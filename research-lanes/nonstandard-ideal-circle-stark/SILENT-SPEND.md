@@ -1,0 +1,96 @@
+# Silent spend: Circle STARK for the whole note relation, verified in one BCH transaction
+
+Goal (RULES.md 5, 6): a spend reveals only the nullifier, the two new leaves, the public
+withdrawal amount and the state change. Amounts of notes, rho, owner secret, spent leaf and
+its position never appear on chain. Everything is enforced by Script, nothing by JS.
+
+## 1. Field and group
+
+- p = 2^31-1. K = GF(p)[u]/(u^4 - 4u^2 + 5), basis (1,u,u^2,u^3). i := u^2 - 2 (i^2 = -1), so K = QM31
+  of Stwo (u^2 = 2 + i) written in the power basis of u. |K| is about 2^124.
+- Encoding of a K element: 4 little-endian uint32 limbs (16 bytes), limb j is the coefficient of u^j.
+- Circle group C = {x + i*y : x^2+y^2=1} in CM31*, cyclic of order 2^31, generator G = 2 + 1268011823 i.
+  g_n := G^(2^31/n). Points are handled as elements zeta of CM31*, zeta^-1 = conj(zeta).
+- Trace length T = 2^12. Row r is the point h_r = g_{2T}^(2r+1). On the trace domain zeta^T = -1.
+- LDE size N = 2^18 (blowup 64). Position i is d_i = g_{2N}^(2i+1).
+- A real column with T values extends to f(zeta) = sum_{k=-T/2..T/2} c_k zeta^k, c_{-k} = conj(c_k),
+  the usual circle-code interpolant (the zeta^{-T/2} coefficient c is split into
+  (c/2)(zeta^{-T/2} - zeta^{T/2})), so values on the LDE domain are again in GF(p).
+
+## 2. Hash relation (all hashes are plain SHA-256 of 64-byte messages, as OP_SHA256 computes)
+
+- ad    = SHA256(sk32 || rho28 || TAG_AD)          one-time address, made by the receiver
+- leaf  = SHA256(ad32 || AMT32), AMT = BE32(a >> 28) || BE32(a & (2^28-1)) || 0^20 || TAG_CM
+- node  = SHA256(left || right), depth 19, append only, empty leaf = 32 zero bytes
+- nf    = SHA256(sk32 || rho28 || TAG_NF)
+- Spend: knows (sk, rho, a_in, path) with leaf in the tree with root R; nf as above;
+  cm1 = leaf(ad1, a1), cm2 = leaf(ad2, a2); a_in = a1 + a2 + w; all amounts in [0, 2^56).
+- Public: R, nf, cm1, cm2, w. Everything else is witness.
+
+## 3. Trace layout, T = 4096 = 8 superblocks of P = 512 rows
+
+- Each superblock has 3 jobs of 144 rows at offsets 0, 144, 288, then 80 idle rows (432..511).
+- One job is one SHA-256 of a 64-byte message, local row u = 0..143:
+  - u 0..3: initial state (IV): A(u) = H3,H2,H1,H0 and E(u) = H7,H6,H5,H4
+  - u 4..67: rounds t = 0..63 of block 1, A(u) = new a, E(u) = new e, W(u) = W_t
+  - u 68..71: feed forward, A(u) = A(u-4) + A(u-68), same for E (also the initial state of block 2)
+  - u 72..135: rounds of block 2. Its message is the constant padding block, so K'_t = K_t + W'_t
+  - u 136..139: feed forward again: digest, A = H3,H2,H1,H0 and E = H7,H6,H5,H4
+  - u 140..143: unused by A, E, W
+- Jobs 0..23 in order: J0 ad, J1 leaf, J2..J20 the 19 tree levels, J21 nf, J22 cm1, J23 cm2.
+- Columns (118, all in GF(p)): A bits 32, E bits 32, W bits 32, limbs Alo Ahi Elo Ehi Wlo Whi,
+  carries cElo[3] cEhi[3] cAlo[2] cAhi[2] cWlo[2] cWhi[2], ring Dlo Dhi.
+- In message rows u 4..19 cW is not a carry: cWlo[0] = b (path bit), cWlo[1] = f_free,
+  cWhi[0] = f_amt, cWhi[1] = f_nf. They are constant over u 4..19.
+  f_free = 1 in J0,J21,J22,J23. f_amt = 1 in J1,J22,J23. f_nf = 1 in J21.
+- Ring D: one 32-bit word per row (two 16-bit limbs), D(r) = D(r-8). It carries the digest of a job
+  to the message rows of the next one. Word i sits at rows congruent to i+4 mod 8.
+  Loaded at u 138..145 from E(-1),E(-3),A(-1),A(-3),A(-5),A(-7),E(-5),E(-7); held from u 146 to
+  u 19 of the next job (across the idle rows for the third job).
+- Random rows (zero knowledge): rows 432..511 of every superblock for all columns except D;
+  rows u 20..137 of every job for D. No constraint reads a random cell with a non-zero selector.
+
+## 4. Constraints (degree at most 3 in the trace times one selector)
+
+Offsets are relative rows. x stands for the lo and hi limb.
+1. booleanity of the 96 bits and 14 carry bits on all non-random rows
+2. limb recomposition of A, E, W on all non-random rows
+3. u 0..3: A, E limbs = IV
+4. rounds, E: Elo + 2^16 cElo = Alo(-4)+Elo(-4)+S1lo(E-1)+Chlo(E-1,E-2,E-3)+Klo+s1*Wlo, hi with + cElo
+   (s1 = 1 only in block 1)
+5. rounds, A: Alo + Alo(-4) + 2^16 (cAlo-1) = Elo + S0lo(A-1) + Majlo(A-1,A-2,A-3), hi with + (cAlo-1)
+6. feed forward of A and E limbs with carry bits cAlo[0], cAhi[0], cElo[0], cEhi[0]
+7. message schedule for u 20..67 with carries cWlo, cWhi
+8. flags constant over u 4..19; flags at u = 4 equal the table above (rows J0,J1,J21,J22,J23)
+9. wiring: u 4..11: (1-f_free)(1-b)(Wx-Dx) = 0; u 12..19: (1-f_free) b (Wx-Dx) = 0;
+   u 4: f_amt (1-f_free) b = 0
+10. u 14..18: f_amt Wx = 0; u 19: tags; u 14,15: f_amt (W bits 28..31 at -2) = 0
+11. u 4..18: f_nf (Wx - Wx(+512)) = 0  (J21 + 512 rows = J0)
+12. J22, u 13: Win(+512) + 2^28 (b + b(+144)) = W + W(+144) + w0;
+    u 12: Win(+512) = W + W(+144) + w1 + b + b(+144), where W = Wlo + 2^16 Whi, w = w1*2^28 + w0
+13. ring load and hold
+14. digests of J20..J23 (u 136..139) equal R, nf, cm1, cm2
+
+Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
+
+## 5. Proof
+
+- Commit 1: trace columns plus a random K-valued polynomial M (4 limbs), leaf = 122 uint32 LE.
+- alpha. Quotient Q = sum alpha^k C_k / Zt, Zt = zeta^{T/2} + zeta^{-T/2}. Exponents of Q lie in [-T, 2T-8].
+  Q = zeta^{-T} sum_{i<4} zeta^{i*3T/4} q_i, blinded with q_i += zeta^{3T/4} t_i - t_{i-1}, deg t < T/4.
+- Commit 2: qt_i = zeta^{-T/2} q_i, leaf = 4 K elements.
+- z in K. Samples: every (column, offset) at z*g_T^offset, and qt_i(z).
+- gamma, delta. F(zeta) = M(zeta) + sum_j delta^j (sum_{k in group j} gamma^k f_k(zeta) - V_j)/(zeta - z_j).
+  zeta^{T/2} F(zeta) is a polynomial of degree < T exactly when all samples are right.
+- FRI on F with three folds of arity 8 (2^18 -> 2^15 -> 2^12 -> 2^9), then the final Laurent polynomial with 8
+  coefficients, exponents -4..3. Fold: value at lambda of the interpolant of the coset (times nothing else).
+- 20 bit grind, then 27 queries. A query opens one trace row, one quotient row, three FRI cosets.
+- Merkle trees: SHA-256, leaf = SHA256(row bytes), node = SHA256(l||r), 32-node caps.
+
+## 6. Transaction
+
+- Input 0: pool NFT, 128-byte commitment with noteRoot and nullifierRoot. Inputs 1..k: kernels, pinned by the
+  pool covenant and recreated as outputs 1..k, so a spend needs no wallet input.
+- Transcript starts from the digest of the pool outpoint, both commitments, the value change and every output.
+- Pool covenant: appends (cm1, cm2) to the note tree and inserts nf into a sparse Merkle tree (depth 128), both
+  in the clear with OP_SHA256.
