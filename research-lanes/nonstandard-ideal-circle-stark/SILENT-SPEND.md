@@ -76,7 +76,16 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
 
 ## 5. Proof
 
-- Commit 1: trace columns plus a random K-valued polynomial M (4 limbs), leaf = 122 uint32 LE.
+- Commit 1: N = 2^18 LDE rows over d_i = g_{2N}^{2i+1}. Each row is 122 uint32 LE
+  (118 M31 trace columns then 4 M31 limbs of the K-valued polynomial M), 488 bytes;
+  leaf = SHA256(row bytes). M has Laurent support [-T/2, T/2-1] in K so zeta^{T/2} M
+  has degree < T. Trace/quotient Merkle trees use natural domain-index leaf order:
+  node = SHA256(l||r), single-leaf path depth log2(N), 32-byte caps.
+- Transcript: seed is the 32-byte transaction/public-statement digest. Each K challenge
+  is four big-endian u32 limbs of a SHA-256 hash reduced mod p (tags: silent/alpha,
+  silent/z, silent/gamma, silent/delta, silent/lambda, silent/grind, silent/query).
+  alpha after traceRoot; commit 2; z after traceRoot+quotientRoot; gamma and delta after
+  z and the encoded samples (413 trace claim values in canonical order, then 4 qt_i(z)).
 - alpha. Quotient Q = sum alpha^k C_k / Zt, Zt = zeta^{T/2} + zeta^{-T/2}.
   A real column has symmetric Laurent support [-T/2, T/2]; each C_k is degree <= 3 in
   columns times one selector, so C_k has support [-2T, 2T] and Q has support
@@ -85,14 +94,37 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
   zeta^{3T/2} Q (chunks 0..2 degrees < 3T/4; chunk 3 degree <= 3T/4, 3T/4+1 coeffs).
   Blinded with q_i += zeta^{3T/4} t_i - t_{i-1}, t_{-1} = t_3 = 0, deg t_i < T/4
   (i = 0,1,2); the four shifted terms telescope to zero.
-- Commit 2: qt_i = zeta^{-T/2} q_i, leaf = 4 K elements.
-- z in K. Samples: every (column, offset) at z*g_T^offset, and qt_i(z).
-- gamma, delta. F(zeta) = M(zeta) + sum_j delta^j (sum_{k in group j} gamma^k f_k(zeta) - V_j)/(zeta - z_j).
-  zeta^{T/2} F(zeta) is a polynomial of degree < T exactly when all samples are right.
-- FRI on F with three folds of arity 8 (2^18 -> 2^15 -> 2^12 -> 2^9), then the final Laurent polynomial with 8
-  coefficients, exponents -4..3. Fold: value at lambda of the interpolant of the coset (times nothing else).
-- 20 bit grind, then 27 queries. A query opens one trace row, one quotient row, three FRI cosets.
-- Merkle trees: SHA-256, leaf = SHA256(row bytes), node = SHA256(l||r), 32-node caps.
+- Commit 2: qt_i = zeta^{-T/2} q_i, support [-T/2, T/2-1] in K (blinding keeps
+  deg q_i < T). Each of the N rows is 4 K elements (16 uint32 LE, 64 bytes);
+  leaf = SHA256(row bytes).
+- z in K. Samples are K-valued. Required pairs are the 413 (column, offset) references
+  of the 180 canonical constraints at offsets 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,
+  +144,+512, evaluated at z*g_T^offset, plus qt_i(z). AIR check at z:
+  C(z) = sum alpha^k C_k(z) = Z_T(z) Q(z), with Q(z) = z^{-T} sum_i z^{i*3T/4} qt_i(z).
+- gamma, delta. F(zeta) = M(zeta) + sum_j delta^j (G_j(zeta) - V_j)/(zeta - z_j),
+  where groups are the 13 distinct points z*g_T^offset (qt_i join offset 0), G_j =
+  sum_{k in group j} gamma^k f_k with f_k the committed column or qt_i polynomial,
+  V_j the same combination of claimed values, and j indexed in the offset order above.
+  zeta^{T/2} F(zeta) is a polynomial of degree < T exactly when all samples are right;
+  F then has Laurent support [-T/2, T/2-1].
+- FRI on F with three folds of arity 8 (2^18 -> 2^15 -> 2^12 -> 2^9). Fold coset:
+  coset base i has points z_i omega_8^k (omega_8 = g_8) with values F[i+k*L/8];
+  interpolate the degree<8 polynomial through those points and evaluate at lambda.
+  Layer roots: commit F values (layer 0), layer 1 (2^15), layer 2 (2^12), each leaf =
+  SHA256(16-byte LE K value). FRI leaves are stored in bit-reversed domain-index order,
+  so each fold coset is an aligned 8-leaf subtree; an opening carries the 8 values plus
+  log2(L)-3 sibling nodes (15, 12, 9). Layer 3 (512 values) is not committed: its values
+  are a Laurent polynomial with 8 K coefficients, exponents -4..3, which are extracted
+  and sent; a query folds layer 2's coset to a layer-3 value and checks it against that
+  polynomial at the layer-3 domain point.
+- 20-bit grind (top 20 bits of SHA-256 grind hash zero, tag silent/grind over roots,
+  samples, final coefficients and u32 nonce), then 27 queries (tag silent/query; unique
+  first-fold orbits i0 = q mod N/8). A query opens one trace row at q (488 B + 18-node
+  path), one quotient row at q (64 B + 18-node path), and three FRI cosets at bases
+  i0 = q mod N/8, i1 = i0 mod N/64, i2 = i1 mod N/512. The verifier recomputes
+  F(d_q) from the opened trace/quotient rows and claims, checks the layer-0 coset
+  contains it, checks each fold against the next layer's opened point, and checks the
+  final folded value against the 8-coefficient polynomial.
 
 ## 6. Transaction
 
@@ -118,8 +150,15 @@ Implemented and locally tested:
 - `src/silent/merkle.ts`, `src/silent/commit.ts`: random M, blinded q_i chunks, qt_i LDE, and
   streaming commit-1 (488-byte rows) / commit-2 (64-byte rows) SHA-256 Merkle trees.
 - Flags-constant constraint C8 uses row u=5..19 compared at offset -1, so the sampled offsets are
-  exactly 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
+  exactly 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512 (413 claim pairs).
+- `src/silent/deep.ts`: point constraint evaluation in K (180 canonical constraints), sample
+  claims, AIR identity at z, DEEP F evaluation and K Laurent coefficient extraction. Measured:
+  F has exactly T=4096 nonzero coefficients on [-T/2,T/2-1] and zero outside.
+- `src/silent/fri.ts`, `src/silent/transcript.ts`, `src/silent/proof.ts`, `src/silent/prover.ts`,
+  `src/silent/verifier.ts`: full prover and JS verifier (commit 1/2, samples, DEEP, three arity-8
+  FRI folds, bit-reversed FRI trees, 20-bit grind, 27 queries, final 8-coeff check). Honest full
+  proof verifies (~90-105 s prove, ~0.2 s verify) and claim/qt/final/nonce/query/root mutations
+  reject.
 
-Not yet implemented: DEEP combination F (samples at z, gamma/delta, rational evaluation on the
-LDE domain), arity-8 FRI folds and final 8-coeff check, 20-bit grind and 27 queries, proof
-encoding, Script verifier kernels, pool covenant/transaction.
+Not yet implemented: byte encoding of the proof/transcript for the lock, Script verifier kernels
+(packed K arithmetic, AIR/DEEP check, FRI folds), pool covenant/transaction, and Chipnet landing.

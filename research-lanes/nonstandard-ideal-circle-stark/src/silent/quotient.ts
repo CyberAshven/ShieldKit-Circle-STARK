@@ -91,6 +91,8 @@ export type SilentDomainData = {
   shiftFactor: number;
   /** LDE arrays of the 118 trace columns on the M-point circle domain. */
   L: Float64Array[];
+  /** Laurent coefficients of the 118 trace columns. */
+  LC: LaurentColumn[];
 };
 
 /** Build the M-point LDE arrays for the 118 trace columns. */
@@ -98,13 +100,15 @@ export function buildColumnDomain(rows: M31El[][], M: number): SilentDomainData 
   if (M % T !== 0) throw new Error("M must be a multiple of T");
   const shiftFactor = M / T;
   const L: Float64Array[] = [];
+  const LC: LaurentColumn[] = [];
   for (let c = 0; c < SILENT_COLUMNS; c += 1) {
     const vals = new Float64Array(T);
     for (let r = 0; r < T; r += 1) vals[r] = Number(rows[r]![c]!);
     const lc: LaurentColumn = laurentFromTrace(vals);
+    LC.push(lc);
     L.push(ldeColumn(lc, M));
   }
-  return { M, shiftFactor, L };
+  return { M, shiftFactor, L, LC };
 }
 
 function extendTable(table: ArrayLike<number>, M: number): Float64Array {
@@ -266,11 +270,13 @@ function buildFormulas(
   return { s1Lo, s1Hi, s0Lo, s0Hi, chLo, chHi, majLo, majHi, sig1Lo, sig1Hi, sig0Lo, sig0Hi };
 }
 
-function buildSelectorsAndConstants(M: number, pub: SilentPublic): {
-  sel: Record<string, Float64Array>;
-  loadSel: Float64Array[];
-  consts: Record<string, Float64Array>;
-} {
+export type SilentRawTables = {
+  selTables: Record<string, number[]>;
+  constTables: Record<string, number[]>;
+  loadTables: number[][];
+};
+
+export function buildSilentRawTables(pub: SilentPublic): SilentRawTables {
   const selTables: Record<string, number[]> = {
     nonRandom: new Array(T).fill(0),
     iv: new Array(T).fill(0),
@@ -392,6 +398,15 @@ function buildSelectorsAndConstants(M: number, pub: SilentPublic): {
   set(selTables.amt13!, base22 + 13, 1);
   set(selTables.amt12!, base22 + 12, 1);
 
+  return { selTables, constTables, loadTables };
+}
+
+function buildSelectorsAndConstants(M: number, pub: SilentPublic): {
+  sel: Record<string, Float64Array>;
+  loadSel: Float64Array[];
+  consts: Record<string, Float64Array>;
+} {
+  const { selTables, constTables, loadTables } = buildSilentRawTables(pub);
   const sel: Record<string, Float64Array> = {};
   for (const [k, v] of Object.entries(selTables)) sel[k] = extendTable(v, M);
   const consts: Record<string, Float64Array> = {};
