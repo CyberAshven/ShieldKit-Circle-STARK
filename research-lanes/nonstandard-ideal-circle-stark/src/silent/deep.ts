@@ -57,8 +57,8 @@ const Q28 = 268435456;
 const WEIGHTS = Array.from({ length: 16 }, (_, j) => 1 << j);
 
 export const SILENT_SAMPLE_OFFSETS = [0, -1, -2, -3, -4, -5, -7, -8, -15, -16, -68, 144, 512] as const;
-/** Number of (column, offset) claims required by the 180 canonical constraints. */
-export const SILENT_CLAIM_COUNT = 413;
+/** Number of (column, offset) claims after committing fixed tables as columns 118..160. */
+export const SILENT_CLAIM_COUNT = 456;
 export type SilentOffset = (typeof SILENT_SAMPLE_OFFSETS)[number];
 
 function kxor3(a: K4, b: K4, c: K4): K4 {
@@ -90,39 +90,54 @@ function wscale(w: number, v: K4): K4 {
   return w === 1 ? v : k4Scale(v, w);
 }
 
-export type K4SelectorValues = {
-  sel: Record<string, K4>;
-  loadSel: K4[];
-  consts: Record<string, K4>;
-};
-
 export type ConstraintTableContext = {
   alphaPows: K4[];
-  selectors: K4SelectorValues;
   pub: SilentPublic;
 };
+
+const ZERO_PUB: SilentPublic = {
+  root: new Uint8Array(32),
+  nf: new Uint8Array(32),
+  cm1: new Uint8Array(32),
+  cm2: new Uint8Array(32),
+  withdraw: 0n,
+};
+const RAW_SHAPE = buildSilentRawTables(ZERO_PUB);
+export const SILENT_SEL_KEYS = Object.keys(RAW_SHAPE.selTables);
+export const SILENT_CONST_KEYS = Object.keys(RAW_SHAPE.constTables);
+export const SILENT_LOAD_COUNT = RAW_SHAPE.loadTables.length;
+export const SILENT_FIXED_BASE = 118;
+export const SILENT_SEL_BASE = SILENT_FIXED_BASE;
+export const SILENT_CONST_BASE = SILENT_SEL_BASE + SILENT_SEL_KEYS.length;
+export const SILENT_LOAD_BASE = SILENT_CONST_BASE + SILENT_CONST_KEYS.length;
+export const SILENT_FIXED_COUNT = SILENT_SEL_KEYS.length + SILENT_CONST_KEYS.length + SILENT_LOAD_COUNT;
+export const SILENT_TRACE_COMMIT_COLUMNS = SILENT_FIXED_BASE + SILENT_FIXED_COUNT;
+const SEL_COL: Record<string, number> = Object.fromEntries(SILENT_SEL_KEYS.map((k, i) => [k, SILENT_SEL_BASE + i]));
+const CONST_COL: Record<string, number> = Object.fromEntries(SILENT_CONST_KEYS.map((k, i) => [k, SILENT_CONST_BASE + i]));
+if (SILENT_FIXED_COUNT !== 43 || SILENT_TRACE_COMMIT_COLUMNS !== 161) {
+  throw new Error(`fixed table count mismatch: ${SILENT_FIXED_COUNT}, ${SILENT_TRACE_COMMIT_COLUMNS}`);
+}
+
+/** Raw M31 fixed tables in commit-1 column order (selectors, constants, load selectors). */
+export function silentFixedTableColumns(pub: SilentPublic): number[][] {
+  const raw = buildSilentRawTables(pub);
+  const out: number[][] = [];
+  for (const k of SILENT_SEL_KEYS) out.push(raw.selTables[k]!);
+  for (const k of SILENT_CONST_KEYS) out.push(raw.constTables[k]!);
+  for (const t of raw.loadTables) out.push(t);
+  return out;
+}
+
+/** Laurent columns of the fixed tables in commit-1 column order. */
+export function silentFixedTableLaurent(pub: SilentPublic): LaurentColumn[] {
+  return silentFixedTableColumns(pub).map((t) => tableToLaurent(t));
+}
 
 /** Convert a raw M31 table into its LaurentColumn. */
 export function tableToLaurent(table: ArrayLike<number>): LaurentColumn {
   const vals = new Float64Array(T);
   for (let r = 0; r < T; r += 1) vals[r] = table[r]!;
   return laurentFromTrace(vals);
-}
-
-/** Evaluate all raw selector/constant tables at z in K. */
-export function evalTablesAtZ(z: K4, pub: SilentPublic): K4SelectorValues {
-  const raw = buildSilentRawTables(pub);
-  const powers = kPowers(z, T / 2);
-  const sel: Record<string, K4> = {};
-  for (const [k, table] of Object.entries(raw.selTables)) {
-    sel[k] = evalLaurentColumnK(tableToLaurent(table), powers);
-  }
-  const consts: Record<string, K4> = {};
-  for (const [k, table] of Object.entries(raw.constTables)) {
-    consts[k] = evalLaurentColumnK(tableToLaurent(table), powers);
-  }
-  const loadSel = raw.loadTables.map((t) => evalLaurentColumnK(tableToLaurent(t), powers));
-  return { sel, loadSel, consts };
 }
 
 export function silentAlphaPowers(alpha: KEl, count: number): K4[] {
@@ -163,8 +178,6 @@ export function evaluateConstraintsAtPoint(
     return v;
   };
   const g = (col: number, offset = 0): K4 => get(col, offset);
-  const s = ctx.selectors.sel;
-  const cs = ctx.selectors.consts;
   const alphaPows = ctx.alphaPows;
   const pub = ctx.pub;
   let acc = K4_ZERO;
@@ -262,7 +275,7 @@ export function evaluateConstraintsAtPoint(
   ];
   for (const col of bitCols) {
     const v = g(col);
-    emit(k4Mul(s.nonRandom!, k4Sub(v, k4Mul(v, v))));
+    emit(k4Mul(g(SEL_COL.nonRandom!), k4Sub(v, k4Mul(v, v))));
   }
 
   // C2 recomposition (6).
@@ -277,7 +290,7 @@ export function evaluateConstraintsAtPoint(
   for (const [bitBase, limbCol] of limbSpecs) {
     let sum = K4_ZERO;
     for (let j = 0; j < 16; j += 1) sum = k4Add(sum, wscale(WEIGHTS[j]!, g(bitBase + j)));
-    emit(k4Mul(s.nonRandom!, k4Sub(g(limbCol), sum)));
+    emit(k4Mul(g(SEL_COL.nonRandom!), k4Sub(g(limbCol), sum)));
   }
 
   // C3 IV (4).
@@ -287,12 +300,12 @@ export function evaluateConstraintsAtPoint(
     [COL.ELO, "ivElo"],
     [COL.EHI, "ivEhi"],
   ];
-  for (const [col, key] of ivSpec) emit(k4Sub(k4Mul(s.iv!, g(col)), cs[key]!));
+  for (const [col, key] of ivSpec) emit(k4Sub(k4Mul(g(SEL_COL.iv!), g(col)), g(CONST_COL[key]!)));
 
   // C4 rounds E (4).
   const emitRoundE = (block: 1 | 2, hi: boolean): void => {
-    const sel = block === 1 ? s.round1! : s.round2!;
-    const kTable = block === 1 ? (hi ? cs.k1Hi! : cs.k1Lo!) : hi ? cs.k2Hi! : cs.k2Lo!;
+    const sel = block === 1 ? g(SEL_COL.round1!) : g(SEL_COL.round2!);
+    const kTable = block === 1 ? (hi ? g(CONST_COL.k1Hi!) : g(CONST_COL.k1Lo!)) : hi ? g(CONST_COL.k2Hi!) : g(CONST_COL.k2Lo!);
     const eCol = hi ? COL.EHI : COL.ELO;
     const a4 = hi ? COL.AHI : COL.ALO;
     const e4 = hi ? COL.EHI : COL.ELO;
@@ -316,7 +329,7 @@ export function evaluateConstraintsAtPoint(
 
   // C5 rounds A (4).
   const emitRoundA = (block: 1 | 2, hi: boolean): void => {
-    const sel = block === 1 ? s.round1! : s.round2!;
+    const sel = block === 1 ? g(SEL_COL.round1!) : g(SEL_COL.round2!);
     const aCol = hi ? COL.AHI : COL.ALO;
     const eCol = hi ? COL.EHI : COL.ELO;
     const cA = hi ? cAhi : cAlo;
@@ -342,7 +355,7 @@ export function evaluateConstraintsAtPoint(
     const left = k4Add(g(col), k4Scale(carry, Q16));
     let right = k4Add(g(col, -4), g(col, -68));
     if (hi) right = k4Add(right, g(lowCarryCol));
-    emit(k4Mul(s.ff!, k4Sub(left, right)));
+    emit(k4Mul(g(SEL_COL.ff!), k4Sub(left, right)));
   };
   emitFF(false, COL.ALO, COL.CALO, COL.CALO);
   emitFF(true, COL.AHI, COL.CAHI, COL.CALO);
@@ -356,26 +369,26 @@ export function evaluateConstraintsAtPoint(
     expr = k4Sub(expr, g(COL.WLO, -7));
     expr = k4Sub(expr, sig0Lo);
     expr = k4Sub(expr, g(COL.WLO, -16));
-    emit(k4Mul(s.sched!, expr));
+    emit(k4Mul(g(SEL_COL.sched!), expr));
     let exprH = k4Add(g(COL.WHI), k4Scale(cWhi, Q16));
     exprH = k4Sub(exprH, sig1Hi);
     exprH = k4Sub(exprH, g(COL.WHI, -7));
     exprH = k4Sub(exprH, sig0Hi);
     exprH = k4Sub(exprH, g(COL.WHI, -16));
     exprH = k4Sub(exprH, cWlo);
-    emit(k4Mul(s.sched!, exprH));
+    emit(k4Mul(g(SEL_COL.sched!), exprH));
   }
 
   // C8 flags constant (4) + flags at u=4 (3).
   for (let c = COL.CWLO; c <= COL.CWHI + 1; c += 1) {
-    emit(k4Mul(s.flagConst!, k4Sub(g(c), g(c, -1))));
+    emit(k4Mul(g(SEL_COL.flagConst!), k4Sub(g(c), g(c, -1))));
   }
   for (const [col, key] of [
     [COL.CWLO + 1, "expFree"],
     [COL.CWHI, "expAmt"],
     [COL.CWHI + 1, "expNf"],
   ] as [number, string][]) {
-    emit(k4Sub(k4Mul(s.u4!, g(col)), cs[key]!));
+    emit(k4Sub(k4Mul(g(SEL_COL.u4!), g(col)), g(CONST_COL[key]!)));
   }
 
   // C9 wiring (5).
@@ -387,36 +400,36 @@ export function evaluateConstraintsAtPoint(
     const f = firstHalf ? k4Mul(k4Sub(ONE, ff), k4Sub(ONE, b)) : k4Mul(k4Sub(ONE, ff), b);
     emit(k4Mul(sel, k4Mul(f, k4Sub(g(wcol), g(dcol)))));
   };
-  emitWire(s.u4_11!, true, true);
-  emitWire(s.u4_11!, true, false);
-  emitWire(s.u12_19!, false, true);
-  emitWire(s.u12_19!, false, false);
+  emitWire(g(SEL_COL.u4_11!), true, true);
+  emitWire(g(SEL_COL.u4_11!), true, false);
+  emitWire(g(SEL_COL.u12_19!), false, true);
+  emitWire(g(SEL_COL.u12_19!), false, false);
   emit(
     k4Mul(
-      s.u4!,
+      g(SEL_COL.u4!),
       k4Mul(g(COL.CWHI), k4Mul(k4Sub(ONE, g(COL.CWLO + 1)), g(COL.CWLO))),
     ),
   );
 
   // C10 zeros (2), top bits (4), tags (2).
   for (const col of [COL.WLO, COL.WHI]) {
-    emit(k4Mul(s.u14_18!, k4Mul(g(COL.CWHI), g(col))));
+    emit(k4Mul(g(SEL_COL.u14_18!), k4Mul(g(COL.CWHI), g(col))));
   }
   for (let k = 28; k < 32; k += 1) {
-    emit(k4Mul(s.u14_15!, k4Mul(g(COL.CWHI), g(COL.W_BITS + k, -2))));
+    emit(k4Mul(g(SEL_COL.u14_15!), k4Mul(g(COL.CWHI), g(COL.W_BITS + k, -2))));
   }
   for (const [col, key] of [
     [COL.WLO, "tagLo"],
     [COL.WHI, "tagHi"],
   ] as [number, string][]) {
-    emit(k4Sub(k4Mul(s.tag!, g(col)), cs[key]!));
+    emit(k4Sub(k4Mul(g(SEL_COL.tag!), g(col)), g(CONST_COL[key]!)));
   }
 
   // C11 J21/J0 shared words (2).
   for (const col of [COL.WLO, COL.WHI]) {
     emit(
       k4Mul(
-        s.u4_18!,
+        g(SEL_COL.u4_18!),
         k4Mul(g(COL.CWHI + 1), k4Sub(g(col), g(col, 512))),
       ),
     );
@@ -431,10 +444,10 @@ export function evaluateConstraintsAtPoint(
       k4Add(wordAt(512), k4Scale(k4Add(g(COL.CWLO), g(COL.CWLO, 144)), Q28)),
       k4Add(k4Add(wordAt(0), wordAt(144)), k4Scale(ONE, w0)),
     );
-    emit(k4Mul(s.amt13!, expr));
+    emit(k4Mul(g(SEL_COL.amt13!), expr));
     let rhs = k4Add(k4Add(k4Add(wordAt(0), wordAt(144)), k4Scale(ONE, w1)), k4Add(g(COL.CWLO), g(COL.CWLO, 144)));
     expr = k4Sub(wordAt(512), rhs);
-    emit(k4Mul(s.amt12!, expr));
+    emit(k4Mul(g(SEL_COL.amt12!), expr));
   }
 
   // C13 ring load (16) + hold (2).
@@ -443,7 +456,7 @@ export function evaluateConstraintsAtPoint(
   for (let k = 0; k < 8; k += 1) {
     const isE = srcKind[k] === "E";
     const off = srcOff[k]!;
-    const sel = ctx.selectors.loadSel[k]!;
+    const sel = g(SILENT_LOAD_BASE + k);
     for (const [dcol, scol] of [
       [COL.DLO, isE ? COL.ELO : COL.ALO],
       [COL.DHI, isE ? COL.EHI : COL.AHI],
@@ -452,7 +465,7 @@ export function evaluateConstraintsAtPoint(
     }
   }
   for (const col of [COL.DLO, COL.DHI]) {
-    emit(k4Mul(s.hold!, k4Sub(g(col), g(col, -8))));
+    emit(k4Mul(g(SEL_COL.hold!), k4Sub(g(col), g(col, -8))));
   }
 
   // C14 digest rows (4).
@@ -462,7 +475,7 @@ export function evaluateConstraintsAtPoint(
     [COL.ELO, "digElo"],
     [COL.EHI, "digEhi"],
   ] as [number, string][]) {
-    emit(k4Sub(k4Mul(s.digest!, g(col)), cs[key]!));
+    emit(k4Sub(k4Mul(g(SEL_COL.digest!), g(col)), g(CONST_COL[key]!)));
   }
 
   if (idx !== 180) throw new Error(`point constraint count ${idx}`);
@@ -473,11 +486,6 @@ export function evaluateConstraintsAtPoint(
 export function silentClaimSpecs(): { column: number; offset: SilentOffset }[] {
   const dummyCtx: ConstraintTableContext = {
     alphaPows: Array.from({ length: 180 }, () => K4_ZERO),
-    selectors: {
-      sel: {},
-      loadSel: [],
-      consts: {},
-    },
     pub: {
       root: new Uint8Array(32),
       nf: new Uint8Array(32),
@@ -486,12 +494,6 @@ export function silentClaimSpecs(): { column: number; offset: SilentOffset }[] {
       withdraw: 0n,
     },
   };
-  // Dummy selectors/constants must exist for lookups; supply zero values.
-  const raw = buildSilentRawTables(dummyCtx.pub);
-  dummyCtx.selectors.sel = Object.fromEntries(Object.keys(raw.selTables).map((k) => [k, K4_ZERO]));
-  dummyCtx.selectors.consts = Object.fromEntries(Object.keys(raw.constTables).map((k) => [k, K4_ZERO]));
-  dummyCtx.selectors.loadSel = raw.loadTables.map(() => K4_ZERO);
-  // Use non-zero alpha powers so emit calls still execute; call evaluator.
   const { used } = evaluateConstraintsAtPoint(() => K4_ZERO, dummyCtx);
   const offsetIndex = new Map<number, number>(SILENT_SAMPLE_OFFSETS.map((o, i) => [o, i]));
   const specs: { column: number; offset: SilentOffset }[] = [];

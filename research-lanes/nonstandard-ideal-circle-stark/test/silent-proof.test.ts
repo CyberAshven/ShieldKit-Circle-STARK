@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { fixtureTrace } from "./silent-fixture.ts";
 import { buildColumnDomain, evaluateQuotient, splitQuotientChunks } from "../src/silent/quotient.ts";
 import { blindQuotientChunks, makeM31Rng, makeMCommit, quotientChunkLde } from "../src/silent/commit.ts";
-import { evalKLaurentAt, k4Add, k4Eq, k4Mul } from "../src/silent/fastfield.ts";
+import { evalKLaurentAt, k4Add, k4Eq, k4Mul, ldeColumn } from "../src/silent/fastfield.ts";
 import { kEl } from "../src/silent/field.ts";
 import {
   buildClaimGroups,
   deepFOnDomain,
-  evalTablesAtZ,
   evaluateConstraintsAtPoint,
+  silentFixedTableLaurent,
   extractKLaurentCoeffs,
   makeTraceClaimSampler,
   quotientValueAtZ,
@@ -32,13 +32,17 @@ test("silent deep: point AIR identity and F degree at M=4T", () => {
   const blinded = blindQuotientChunks(chunks, makeM31Rng(777));
   const Mpoly = makeMCommit(M, makeM31Rng(1234));
   const domain = buildColumnDomain(trace.rows, M);
+  const fixedLC = silentFixedTableLaurent(trace.public);
+  const fixedL = fixedLC.map((lc) => ldeColumn(lc, M));
+  const allLC = [...domain.LC, ...fixedLC];
+  const allL = [...domain.L, ...fixedL];
   const qtLde = quotientChunkLde(blinded, M);
   const z = [0x1234567, 0x2345678, 0x3456789, 0x456789a] as const;
   const gamma = [0x7654321, 0x6543210, 0x5432109, 0x4321098] as const;
   const delta = [0x0abcdef, 0x1bcdef0, 0x2cdef01, 0x3def012] as const;
   const qtSamples = blinded.q.map((qi) => evalKLaurentAt(qi, z));
   const specs = silentClaimSpecs();
-  const sampler = makeTraceClaimSampler(domain.LC, z);
+  const sampler = makeTraceClaimSampler(allLC, z);
   const claims: (readonly [number, number, number, number])[] = [];
   const claimMap = new Map<string, typeof claims[number]>();
   for (const sp of specs) {
@@ -51,17 +55,15 @@ test("silent deep: point AIR identity and F degree at M=4T", () => {
     if (!v) throw new Error("missing");
     return v;
   };
-  const selectors = evalTablesAtZ(z, trace.public);
   const point = evaluateConstraintsAtPoint(claimLookup, {
     alphaPows: silentAlphaPowers(alpha, 180),
-    selectors,
     pub: trace.public,
   });
   const Qz = quotientValueAtZ(z, qtSamples);
   assert.equal(k4Eq(point.value, k4Mul(zTAt(z), Qz)), true);
 
   const F = deepFOnDomain({
-    columnsLde: domain.L,
+    columnsLde: allL,
     mLde: Mpoly.lde,
     qtLde,
     claimSampler: claimLookup,

@@ -11,6 +11,7 @@ import {
   encodeTraceRow,
   SilentMerkle,
   QUOTIENT_ROW_BYTES,
+  TRACE_COMMIT_COLUMNS,
   TRACE_ROW_BYTES,
 } from "./merkle.ts";
 import { sha256 } from "../pool/bytes.ts";
@@ -124,7 +125,7 @@ export function quotientChunkLde(blinded: BlindedChunks, N: number): Float64Arra
 /** Streaming commit 1: 488-byte rows = 118 column values + 4 M limbs. */
 export function buildTraceCommitment(lde: Float64Array[], m: SilentMCommit): SilentMerkle {
   const n = m.lde[0]!.length;
-  if (lde.length !== 118) throw new Error("trace commitment columns");
+  if (lde.length !== TRACE_COMMIT_COLUMNS) throw new Error("trace commitment columns");
   for (const c of lde) if (c.length !== n) throw new Error("trace commitment width");
   const hashes: Uint8Array[] = new Array(n);
   const buf = new Uint8Array(TRACE_ROW_BYTES);
