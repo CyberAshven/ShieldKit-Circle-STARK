@@ -101,3 +101,20 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
 - Transcript starts from the digest of the pool outpoint, both commitments, the value change and every output.
 - Pool covenant: appends (cm1, cm2) to the note tree and inserts nf into a sparse Merkle tree (depth 128), both
   in the clear with OP_SHA256.
+
+## 7. Implementation status (branch `feat/silent-spend`)
+
+Implemented and locally tested:
+- `src/silent/field.ts`: power-basis K = GF(p)[u]/(u^4-4u^2+5), inverses, encoding, circle embedding.
+- `src/silent/domain.ts`: trace T=2^12 and LDE N=2^18 circle domains.
+- `src/silent/sha-trace.ts`: 4096-row 24-job SHA-256 trace, ring D, flags, random rows; digests
+  cross-checked against Node SHA-256.
+- `src/silent/air.ts`: C1..C14 checked on honest and mutated traces; idle/D random cells are free.
+- `src/silent/fastfield.ts`: Number M31/CM31 arithmetic, radix-2 NTT, Laurent interpolation and
+  full LDE evaluation (one 4096-row column ~0.3 s).
+- `src/silent/quotient.ts`: 180 canonical constraints combined with alpha on a 4T domain; C
+  vanishes on the trace domain; Q = C/Z_T support measured exactly [-3T/2, 3T/2]; chunk split.
+
+Not yet implemented: blinded q_i / M polynomial commitments, round-1/round-2 and FRI Merkle trees
+(leaf=SHA256(row), node=SHA256(l||r)), DEEP combination F, arity-8 folds and final 8-coeff check,
+proof encoding, Script verifier kernels, pool covenant/transaction.
