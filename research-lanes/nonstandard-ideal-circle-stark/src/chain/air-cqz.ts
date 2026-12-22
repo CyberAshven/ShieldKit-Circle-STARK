@@ -68,6 +68,8 @@ export const AIR_OFF_QTABLE = 957;
 export const HASH_CELL_COMMIT = 32;
 export const HASH_CELL_LEAF = 40;
 export const HASH_CELL_NF = 48;
+/** Cells 32..55 hold the 96-byte amountCommit||leaf||nf hash-leaf blob, not T cells. */
+export const HASH_CELL_END = 56;
 export const AIR_OFF_IDX = 1101;
 export const AIR_OFF_CELLS = 1173;
 export const AIR_OFF_NTABLE = 1429;
@@ -381,7 +383,9 @@ export function recookNewtonFromPacked(
   const cells = decodeFeltBlob(packed.subarray(AIR_OFF_CELLS, AIR_OFF_CELLS + TRACE_LEN * 4));
   const interp = interpolateCircle(
     smallDomain,
-    cells.map((v) => add(v, maskC)),
+    // Cells 32..55 are the raw 96-byte hash-leaf blob, not field cells; they are
+    // not part of Newton T. Reduce any remaining raw 4-byte word modulo M31.
+    cells.map((v, i) => (i >= HASH_CELL_COMMIT && i < HASH_CELL_END ? 0n : add(v % M31, maskC))),
   );
   out.set(encodeFeltBlob(padNewton(interp.even)), AIR_OFF_EVEN);
   out.set(encodeFeltBlob(padNewton(interp.odd)), AIR_OFF_ODD);
@@ -1113,8 +1117,9 @@ export function fsIndex0Asm(): string {
 }
 
 /**
- * One FS slot: (qTable[slot] − R(i)) · Z([i]G) equals N from T.
- * Independent AIR numerator — masked nTable would cancel R.
+ * One FS slot: (qTable[slot] − R(i)) · Z([i]G) equals packed nTable[slot]
+ * (booleanity C at the occupancy query). The Bind-T kernel recomputes the
+ * packed FS index table from the seed; slot kernels read the bound table.
  */
 export function slotCqzAsm(slot = 0): string {
   return slotRCqzAsm(slot);

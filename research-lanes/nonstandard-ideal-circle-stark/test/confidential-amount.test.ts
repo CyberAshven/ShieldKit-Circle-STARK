@@ -174,7 +174,7 @@ describe("hash/PQ note-amount commit", () => {
   });
 
   it("shipped path is Circle FRI, not Groth16 / pairing", () => {
-    assert.equal(circleFriPlugin.family, "circle-fri-m31");
+    assert.equal(circleFriPlugin.family, "circle-fri-m31-qm31");
     const d = describePlugins() as { zkp: Array<{ family: string }>; side: Array<{ family: string }> };
     assert.ok(d.side.some((s) => s.family === "sha256-tagged-amount"));
     assert.ok(!d.zkp.some((z) => /groth|pairing|bn254|bls12/i.test(z.family)));

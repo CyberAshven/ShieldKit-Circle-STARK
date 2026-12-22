@@ -372,8 +372,9 @@ ${defineFn(vanishingUnrolledAsm(VANISH_XS), 3, "vanish")}
 }
 
 /**
- * One FS slot: (qTable[slot] − R(i)) · Z([i]G) equals C(z).
- * Honest C = 0 (FRI_VERSION 9 residual interpolant). Independent of nTable.
+ * One FS slot: (qTable[slot] − R(i)) · Z([i]G) equals packed nTable[slot]
+ * (booleanity C at the occupancy query). The Bind-T kernel recomputes the
+ * packed FS index table from the seed; slot kernels read the bound table.
  */
 export function slotRCqzBodyAsm(slot = 0, smulDef = 2, vanishDef = 3): string {
   const qOff = AIR_OFF_QTABLE + slot * 4;

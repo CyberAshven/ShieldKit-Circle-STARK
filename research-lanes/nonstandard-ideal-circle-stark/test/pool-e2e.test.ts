@@ -5,9 +5,9 @@ import { circleFriPlugin } from "../src/backends/circle/plugin.ts";
 import { decodeFriProof, wDeposit } from "../src/backends/circle/fri.ts";
 import { applyAggregate, applyDeposit, applyWithdraw } from "../src/pool/transition.ts";
 import { mixChangedRootsAndReserve, runMixSuccessor } from "../src/pool/mix-successor.ts";
-import { IncrementalMerkle, NullifierSet, commitNote, type Note } from "../src/pool/notes.ts";
+import { IncrementalMerkle, NullifierSet, commitNote, ownerPublicKey, type Note } from "../src/pool/notes.ts";
 import { emptyState } from "../src/pool/state.ts";
-import { writeI64BE, writeU64BE } from "../src/pool/bytes.ts";
+import { writeI64BE, writeI64LE, writeU64BE } from "../src/pool/bytes.ts";
 import { compileCovenantSuccessor } from "../src/chain/covenant-spend.ts";
 import { createLabWallet } from "../src/chain/wallet.ts";
 import { encodePublicPaa1, utxoValueFor } from "../src/pool/state.ts";
@@ -28,6 +28,8 @@ import { add, encodeLe, mul } from "../src/backends/circle/m31.ts";
 import { openingMaskAt, openingMaskFelt } from "../src/backends/circle/witness-mask.ts";
 import { circleDomain } from "../src/backends/circle/fri.ts";
 import { TRACE_LEN } from "../src/backends/circle/params.ts";
+import { defaultInternalHash } from "../src/backends/circle/internal-hash.ts";
+import { booleanityMixLde, shaBitLdeLeaves } from "../src/chain/sha-bit-air.ts";
 
 function parsePushes(script: Uint8Array): Uint8Array[] {
   const out: Uint8Array[] = [];
@@ -111,7 +113,7 @@ function runMix(label: string): { anonSet: number; reserve: bigint; noteRoot: st
 }
 
 describe("pool e2e mix", () => {
-  it("grows the set twice; withdraw does not publish the spent leaf", async () => {
+  it("grows the set twice; withdraw opens the note but never the owner secret", async () => {
     const a = runMix("run1");
     const b = runMix("run2");
     assert.ok(a.anonSet >= 8);
@@ -159,14 +161,33 @@ describe("pool e2e mix", () => {
     if (typeof tx === "string") throw new Error(tx);
     const unlocking = tx.inputs[0]!.unlockingBytecode;
     const pushes = parsePushes(unlocking);
-    assert.equal(pushes.length, 2, "unlocking is packed AIR + redeem only");
-    assert.equal(pushes[0]!.length, AIR_PACKED_SIZE);
-    assert.equal(containsBytes(unlocking, spentAuth.leaf), false, "spent leaf must not appear");
-    assert.equal(containsBytes(unlocking, spentNote.rho), false, "rho must not appear");
-    assert.equal(containsBytes(unlocking, spentNote.ownerSecret), false, "owner must not appear");
-    assert.equal(containsBytes(unlocking, spentAuth.nullifier), false, "nullifier stays in verifyFri");
+    assert.equal(pushes.length, 2, "unlocking is packed AIR + FRI pairs + redeem");
+    assert.ok(pushes[0]!.length > AIR_PACKED_SIZE, "carrier holds packed AIR and FRI pair openings");
+    // The pool input carries the packed AIR hash-leaf cells (leaf, nullifier,
+    // amountCommit) plus masked FRI pairs; the note-auth kernel input opens the note.
+    assert.equal(containsBytes(unlocking, spentAuth.leaf), true, "packed AIR publishes the spent leaf hash");
+    assert.equal(containsBytes(unlocking, spentAuth.nullifier), true, "packed AIR publishes the nullifier");
+    assert.equal(containsBytes(unlocking, spentNote.rho), false, "pool unlocking does not carry rho");
+    const unlockings = tx.inputs.map((inp) => inp.unlockingBytecode);
+    assert.equal(
+      unlockings.some((u) => containsBytes(u, spentNote.ownerSecret)),
+      false,
+      "owner secret must never appear on chain",
+    );
+    assert.ok(
+      unlockings.some((u) => containsBytes(u, spentNote.rho)),
+      "note-auth kernel opens rho on chain",
+    );
+    assert.ok(
+      unlockings.some((u) => containsBytes(u, writeI64LE(spentNote.amountSats))),
+      "note-auth kernel opens the amount on chain",
+    );
+    assert.ok(
+      unlockings.some((u) => containsBytes(u, ownerPublicKey(spentNote.ownerSecret))),
+      "note-auth kernel publishes the owner public key",
+    );
     for (const sib of spentAuth.path) {
-      assert.equal(containsBytes(unlocking, sib), false, "spent merkle path must not appear");
+      assert.equal(containsBytes(unlocking, sib), false, "spent merkle path does not appear in the pool input");
     }
     assert.equal(
       containsBytes(unlocking, writeI64BE(mix.statement.publicAmountSats)),
@@ -206,14 +227,29 @@ describe("pool e2e mix", () => {
       assert.equal(secrets.includes(recoverT(i)), false, `reserve/note limbs must not appear at T(${i})`);
     }
     assert.equal(recoverT(5), add(absDelta % 2147483647n, maskC), "T(5) binds abs public net");
-    const q0 = packed.slice(AIR_OFF_QTABLE, AIR_OFF_QTABLE + 4);
-    const slot = nqzAt(mix.statement, decoded.queries[0]!.index);
-    const maskedQ = add(
-      slot.q,
-      openingMaskAt(decoded.viewingCommit!, decoded.queries[0]!.index, undefined, slot.z),
+    const hashWit = {
+      amountSats: spentNote.amountSats,
+      rho: spentNote.rho,
+      owner: spentNote.ownerSecret,
+      poolInstanceId: mix.statement.oldState.poolInstanceId,
+      action: mix.statement.action,
+    };
+    const small = circleDomain(TRACE_LEN);
+    const big = circleDomain();
+    const mixB = booleanityMixLde(
+      shaBitLdeLeaves(hashWit, small, big).columnsLde,
+      small,
+      big,
+      defaultInternalHash(),
+      decoded.hashBitRoot ?? new Uint8Array(32),
     );
+    const q0 = packed.slice(AIR_OFF_QTABLE, AIR_OFF_QTABLE + 4);
+    const i0 = decoded.queries[0]!.index;
+    const slot = nqzAt(mix.statement, i0);
+    const rawQ = add(slot.q, mixB.qLde[i0]!);
+    const maskedQ = add(rawQ, openingMaskAt(decoded.viewingCommit!, i0, undefined, slot.z));
     assert.deepEqual(q0, encodeLe(maskedQ));
     assert.equal(decoded.queries[0]!.layers[0]!.value, maskedQ);
-    assert.notEqual(decoded.queries[0]!.layers[0]!.value, slot.q);
+    assert.notEqual(decoded.queries[0]!.layers[0]!.value, rawQ);
   });
 });

@@ -485,7 +485,10 @@ export function proveFri(statement: PoolStatement, witness: FriWitness = {}, opt
   const big = circleDomain(FRI_N);
   const viewingKey = freshViewingKey();
   const vCommit = viewingCommit(viewingKey, hash);
-  const bitBuilt = shaBitLdeLeaves(hashWit, small, circleDomain(SHA_BIT_N));
+  // Prefix the SHA-bit leaves with the statement's note opens: for the default
+  // SHA-256 hash these equal the witness opens; alt InternalHash publics stay
+  // verifiable without the viewing key.
+  const bitBuilt = shaBitLdeLeaves(hashWit, small, circleDomain(SHA_BIT_N), shaPublicPrefix(opens));
   const bitRoot = new MerkleTree(bitBuilt.leaves, hash).root;
   const friCols = shaBitLdeLeaves(hashWit, small, big).columnsLde;
   const mix = booleanityMixLde(friCols, small, big, hash, bitRoot);
