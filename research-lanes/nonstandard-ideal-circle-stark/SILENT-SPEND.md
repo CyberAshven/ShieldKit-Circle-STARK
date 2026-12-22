@@ -114,7 +114,12 @@ Implemented and locally tested:
   full LDE evaluation (one 4096-row column ~0.3 s).
 - `src/silent/quotient.ts`: 180 canonical constraints combined with alpha on a 4T domain; C
   vanishes on the trace domain; Q = C/Z_T support measured exactly [-3T/2, 3T/2]; chunk split.
+- `src/silent/fastfield.ts` (K4 section): Number QM31 ops, K-valued Laurent LDE evaluation.
+- `src/silent/merkle.ts`, `src/silent/commit.ts`: random M, blinded q_i chunks, qt_i LDE, and
+  streaming commit-1 (488-byte rows) / commit-2 (64-byte rows) SHA-256 Merkle trees.
+- Flags-constant constraint C8 uses row u=5..19 compared at offset -1, so the sampled offsets are
+  exactly 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
 
-Not yet implemented: blinded q_i / M polynomial commitments, round-1/round-2 and FRI Merkle trees
-(leaf=SHA256(row), node=SHA256(l||r)), DEEP combination F, arity-8 folds and final 8-coeff check,
-proof encoding, Script verifier kernels, pool covenant/transaction.
+Not yet implemented: DEEP combination F (samples at z, gamma/delta, rational evaluation on the
+LDE domain), arity-8 FRI folds and final 8-coeff check, 20-bit grind and 27 queries, proof
+encoding, Script verifier kernels, pool covenant/transaction.

@@ -349,10 +349,8 @@ function buildSelectorsAndConstants(M: number, pub: SilentPublic): {
     }
     for (const u of [68, 69, 70, 71, 136, 137, 138, 139]) set(selTables.ff!, base + u, 1);
     for (let u = 20; u <= 67; u += 1) set(selTables.sched!, base + u, 1);
-    for (let u = 4; u <= 18; u += 1) {
-      set(selTables.flagConst!, base + u, 1);
-      set(selTables.u4_18!, base + u, 1);
-    }
+    for (let u = 4; u <= 18; u += 1) set(selTables.u4_18!, base + u, 1);
+    for (let u = 5; u <= 19; u += 1) set(selTables.flagConst!, base + u, 1);
     set(selTables.u4!, base + 4, 1);
     for (let u = 4; u <= 11; u += 1) set(selTables.u4_11!, base + u, 1);
     for (let u = 12; u <= 19; u += 1) set(selTables.u12_19!, base + u, 1);
@@ -620,7 +618,7 @@ export function evaluateQuotient(
   // C8: flags constant over u=4..19 (4) + flags at u=4 table (3).
   for (let c = COL.CWLO; c <= COL.CWHI + 1; c += 1) {
     for (let i = 0; i < M; i += 1) {
-      scratch[i] = fmul(sel.flagConst![i]!, fsub(get(c, i), getShift(c, 1, i)));
+      scratch[i] = fmul(sel.flagConst![i]!, fsub(get(c, i), getShift(c, -1, i)));
     }
     emit(scratch);
   }
