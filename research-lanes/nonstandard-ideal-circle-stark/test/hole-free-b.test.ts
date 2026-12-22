@@ -216,6 +216,8 @@ describe("hole-free statistical-soundness kernels (B)", () => {
       newState: w.statement.newState,
       proof,
       statement: w.statement,
+      note,
+      change,
       lockKind: "p2sh32",
       envelope: "standard",
     });

@@ -34,7 +34,6 @@ import {
 } from "../src/chain/air-cqz.ts";
 import { compileFoldKernel, compileFoldLockP2sh32, foldKernelUnlocking } from "../src/chain/fold-kernel.ts";
 import { FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
-import { includeNoteAuth } from "../src/chain/note-auth-kernel.ts";
 
 const outDir = process.argv[2] ?? join(process.cwd(), "survey");
 mkdirSync(outDir, { recursive: true });
@@ -373,7 +372,7 @@ const densitySurvey = {
   at: byteSurvey.at,
   slotKernelCount: SLOT_KERNEL_COUNT,
   consensusSlots: SLOT_KERNEL_COUNT_CONSENSUS,
-  includeNoteAuth: includeNoteAuth(SLOT_KERNEL_COUNT_CONSENSUS),
+  includeNoteAuth: true,
   redeemSizes: {
     fold0: compileFoldKernel(1, 0).length,
     fold35: compileFoldKernel(1, 35).length,

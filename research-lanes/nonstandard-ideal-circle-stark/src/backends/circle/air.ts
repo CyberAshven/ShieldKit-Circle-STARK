@@ -133,15 +133,27 @@ export function checkAuthRelation(
   if (isZero32(statement.nullifier)) return { ok: false, reason: "withdraw nullifier zero" };
   const nf = nullifierOf(opened, statement.oldState.poolInstanceId, hash);
   if (!eq32(auth.nullifier, nf)) return { ok: false, reason: "nullifier preimage" };
-  if (!eq32(statement.oldState.noteRoot, statement.newState.noteRoot)) {
-    const append = checkAppend(statement, auth, hash);
-    if (!append.ok) return append;
-  }
   const absNet = statement.publicAmountSats < 0n ? -statement.publicAmountSats : 0n;
   if (witness.batch && witness.batch.length > 0) {
     return checkBatchSpends(statement, witness.batch, hash);
   }
   if (auth.amountSats < absNet) return { ok: false, reason: "withdraw exceeds note" };
+  if ((auth.amountSats > absNet) !== auth.createdPath.length > 0) {
+    return { ok: false, reason: "change note" };
+  }
+  return checkSpend(statement, auth, hash);
+}
+
+/** The spent leaf is zeroed, then an optional change leaf is appended. Nothing else moves. */
+function checkSpend(
+  statement: PoolStatement,
+  auth: FriAuth,
+  hash: InternalHash,
+): { ok: true } | { ok: false; reason: string } {
+  const spentRoot = IncrementalMerkle.rootFrom(ZERO32, auth.index, auth.path, hash);
+  if (auth.createdPath.length > 0) return checkAppend(statement, auth, hash, spentRoot);
+  if (!isZero32(auth.createdLeaf)) return { ok: false, reason: "created leaf without a path" };
+  if (!eq32(statement.newState.noteRoot, spentRoot)) return { ok: false, reason: "spent leaf not removed" };
   return { ok: true };
 }
 
@@ -150,7 +162,7 @@ export function checkBatchSpends(
   batch: FriMembership[],
   hash: InternalHash,
 ): { ok: true } | { ok: false; reason: string } {
-  const root = membershipRoot(statement);
+  let root = membershipRoot(statement);
   const absNet = statement.publicAmountSats < 0n ? -statement.publicAmountSats : 0n;
   const seen = new Set<number>();
   let sum = 0n;
@@ -162,11 +174,13 @@ export function checkBatchSpends(
     if (!nativeWalk(leaf, s.index, s.path, root, hash)) {
       return { ok: false, reason: "batch membership" };
     }
+    root = IncrementalMerkle.rootFrom(ZERO32, s.index, s.path, hash);
     const nf = nullifierOf(s.note, statement.oldState.poolInstanceId, hash);
     if (isZero32(nf)) return { ok: false, reason: "batch nullifier" };
     sum += s.note.amountSats;
   }
   if (sum !== absNet) return { ok: false, reason: "batch sum != public net" };
+  if (!eq32(root, statement.newState.noteRoot)) return { ok: false, reason: "batch leaves not removed" };
   return { ok: true };
 }
 
@@ -195,19 +209,18 @@ export function checkPublicAuthRelation(
   }
   if (!eq32(auth.nullifier, statement.nullifier)) return { ok: false, reason: "nullifier != statement" };
   if (isZero32(statement.nullifier)) return { ok: false, reason: "withdraw nullifier zero" };
-  if (!eq32(statement.oldState.noteRoot, statement.newState.noteRoot)) {
-    const append = checkAppend(statement, auth, hash);
-    if (!append.ok) return append;
-  }
-  return { ok: true };
+  // The published auth describes one note. A batch is checked note by note in script.
+  if (statement.newState.withdrawalCount - statement.oldState.withdrawalCount > 1n) return { ok: true };
+  return checkSpend(statement, auth, hash);
 }
 
 function checkAppend(
   statement: PoolStatement,
   auth: FriAuth,
   hash: InternalHash = defaultInternalHash(),
+  baseRoot: Uint8Array = statement.oldState.noteRoot,
 ): { ok: true } | { ok: false; reason: string } {
-  if (!nativeWalk(ZERO32, auth.createdIndex, auth.createdPath, statement.oldState.noteRoot, hash)) {
+  if (!nativeWalk(ZERO32, auth.createdIndex, auth.createdPath, baseRoot, hash)) {
     return { ok: false, reason: "append old" };
   }
   if (!nativeWalk(auth.createdLeaf, auth.createdIndex, auth.createdPath, statement.newState.noteRoot, hash)) {

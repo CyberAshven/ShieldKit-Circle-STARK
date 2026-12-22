@@ -13,7 +13,7 @@ import { compileChainedWithdraw } from "../src/chain/chained.ts";
 import { booleanityKernelCount } from "../src/chain/booleanity-kernel.ts";
 import { SLOT_KERNEL_COUNT, SLOT_KERNEL_COUNT_CONSENSUS } from "../src/chain/air-cqz.ts";
 import { foldKernelCount, foldQueriesPerKernel, slotInputsCount } from "../src/chain/fold-kernel.ts";
-import { includeNoteAuth, prefixExtraKernelCount } from "../src/chain/note-auth-kernel.ts";
+import { prefixExtraKernelCount } from "../src/chain/note-auth-kernel.ts";
 import {
   CONSENSUS_TX_BYTES,
   KERNEL_UNLOCK_PAD_HIGH,
@@ -51,7 +51,7 @@ const change = w.created?.note;
 
 function hexLeak(raw: Uint8Array): boolean {
   const h = Buffer.from(raw).toString("hex");
-  return h.includes(Buffer.from(note.rho).toString("hex")) || h.includes(Buffer.from(note.ownerSecret).toString("hex"));
+  return h.includes(Buffer.from(note.ownerSecret).toString("hex"));
 }
 
 function maxUnlock(raw: Uint8Array): { n: number; padded: number } {
@@ -70,8 +70,8 @@ function kernels(slotKernels: number, envelope: "standard" | "consensus") {
     folds: foldKernelCount(slotKernels),
     foldQueries: foldQueriesPerKernel(slotKernels),
     slotInputs: slotInputsCount(slotKernels),
-    noteAuth: includeNoteAuth(slotKernels),
-    prefixExtra: prefixExtraKernelCount(slotKernels),
+    noteAuth: true,
+    prefixExtra: prefixExtraKernelCount(),
     booleanity: booleanityKernelCount(slotKernels, envelope !== "standard"),
   };
 }
@@ -117,8 +117,6 @@ const b = compileCovenantSuccessor({
 });
 const c = compileChainedWithdraw({
   wallet,
-  tapeUtxo: { tx_hash: "aa".repeat(32), tx_pos: 0, value: 400_000 },
-  digest: proof.slice(0, 32),
   proof,
   pool,
   newState,

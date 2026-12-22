@@ -151,6 +151,8 @@ describe("pool e2e mix", () => {
       newState: mix.statement.newState,
       proof: mix.proof,
       statement: mix.statement,
+      note: mix.spent.note,
+      change: mix.change,
       lockKind: "p2sh32",
     });
     const tx = decodeTransaction(measured.raw);

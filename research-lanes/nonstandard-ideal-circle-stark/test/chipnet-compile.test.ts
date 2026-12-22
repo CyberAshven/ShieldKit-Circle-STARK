@@ -30,8 +30,8 @@ describe("covenant five-point compile", () => {
       note,
     );
     const w = applyWithdraw(d.machine, note, d.index, LAB_PAYOUT_DIGEST, 3_000n);
-    const proof = encodeFriProof(proveFri(d.statement, wDeposit(note, d.index, d.path)));
-    const sizes = measureGenesisAndSuccessor(d.machine.state, w.machine.state, proof);
+    const proof = encodeFriProof(proveFri(w.statement, wWithdraw(note, d.index, w.path, w.created)));
+    const sizes = measureGenesisAndSuccessor(w.statement, proof, note, w.created?.note);
     assert.ok(sizes.genesisP2sh32.txBytes <= 100_000);
     assert.ok(sizes.genesisP2s.txBytes <= 100_000);
     assert.ok(sizes.successorP2sh32.txBytes <= 100_000);
@@ -76,12 +76,13 @@ describe("covenant five-point compile", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       lockKind: "p2sh32",
     });
     assert.ok(Buffer.from(measured.raw).toString("hex").includes("50414131"), "successor must embed public PAA1");
     assert.equal(Buffer.from(measured.raw).toString("hex").includes("5041413153544d54"), false, "full PAA1STMT preimage stays off the unlocking");
     const rawHex = Buffer.from(measured.raw).toString("hex");
-    assert.equal(rawHex.includes(Buffer.from(note.rho).toString("hex")), false, "spent rho must not appear in successor");
     assert.equal(
       rawHex.includes(Buffer.from(note.ownerSecret).toString("hex")),
       false,

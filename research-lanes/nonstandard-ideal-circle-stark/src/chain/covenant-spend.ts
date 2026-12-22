@@ -50,6 +50,8 @@ import {
   p2sh32Unlocking,
   poolLockP2s,
   poolLockP2sFor,
+  poolKernelLocks,
+  type TapePin,
   poolLockP2sh32,
 } from "./covenant-p2s.ts";
 import { decodeFriProof } from "../backends/circle/fri.ts";
@@ -62,12 +64,9 @@ import {
   TAPE_HOP_OUT_SATS,
   type TxEnvelope,
 } from "./envelope.ts";
-import { packedAirCarrierUnlocking } from "./proof-cargo.ts";
-import { tapeTipUnlocking } from "./tape-tip.ts";
+import { tapeDoneUnlocking, tapeHopUnlocking } from "./tape-tip.ts";
 import { collectFriOpenings, friShardUnlockings, openingPairsBlob, packedWithPairs, queryPairShard } from "./fri-openings.ts";
 import {
-  compileCqzLockP2sh32,
-  compileSlotsLockP2sh32,
   cqzKernelUnlocking,
   AIR_PACKED_SIZE,
   encodeAirPacked,
@@ -76,20 +75,23 @@ import {
   SLOTS_PER_KERNEL,
   slotsKernelUnlocking,
 } from "./air-cqz.ts";
-import { compileFoldLockP2sh32, foldBooleanityPins, foldKernelCount, foldKernelUnlocking, foldQueriesPerKernel, slotInputsCount } from "./fold-kernel.ts";
-import { compileGrindLockP2sh32, grindKernelUnlocking } from "./grind-kernel.ts";
-import { compileAlgebraicCLockP2sh32, algebraicCKernelUnlocking } from "./algebraic-c-kernel.ts";
-import { compileNoteAuthStepLockP2sh32, noteAuthStepUnlocking } from "./note-auth-step-kernel.ts";
+import { foldBooleanityPins, foldKernelCount, foldKernelUnlocking, foldQueriesPerKernel, slotInputsCount } from "./fold-kernel.ts";
+import { grindKernelUnlocking } from "./grind-kernel.ts";
+import { algebraicCKernelUnlocking } from "./algebraic-c-kernel.ts";
 import {
-  compileNoteAuthLockP2sh32,
-  includeNoteAuth,
-  noteAuthKernelUnlocking,
+  compileNoteAuthStepKernel,
+  compileNoteAuthStepLockP2sh32,
+  noteAuthStepUnlocking,
+  type StepSpec,
+} from "./note-auth-step-kernel.ts";
+import { signNoteInput } from "./note-sign.ts";
+import {
+  compileNoteAuthKernel,
   noteAuthUnlockingFromProof,
   prefixExtraKernelCount,
 } from "./note-auth-kernel.ts";
 import {
   booleanityKernelCount,
-  compileBooleanityLocks,
   occupancyBoolUnlockings,
 } from "./booleanity-kernel.ts";
 import type { PoolStatement } from "../pool/statement.ts";
@@ -121,16 +123,13 @@ function compiler() {
 function lockOf(
   kind: LockKind,
   slotKernels = SLOT_KERNEL_COUNT,
-  forceNoteAuth = false,
-  tapeTipLock?: Uint8Array,
-  finalNfRoot?: Uint8Array,
+  tape?: TapePin,
   stepLocks: readonly Uint8Array[] = [],
   booleanity?: boolean,
-  omitNoteAuth = false,
 ): Uint8Array {
   return kind === "p2s"
-    ? poolLockP2sFor({ slotKernels, forceNoteAuth, tapeTipLock, finalNfRoot, stepLocks, booleanity, omitNoteAuth })
-    : poolLockP2sh32({ slotKernels, forceNoteAuth, tapeTipLock, finalNfRoot, stepLocks, booleanity, omitNoteAuth });
+    ? poolLockP2sFor({ slotKernels, tape, stepLocks, booleanity })
+    : poolLockP2sh32({ slotKernels, tape, stepLocks, booleanity });
 }
 
 function measureOf(
@@ -166,38 +165,13 @@ export function compileCovenantSpend(args: {
   slotKernels?: number;
   envelope?: TxEnvelope;
   /**
-   * Envelope C: mint N sibling NFTs in the same (genesis) category, each holding
-   * the OLD PAA1. Each tape hop spends one as input 0 so cqz's
-   * bindPackedStmtToPaa1Asm finds a commitment there, and mutates it to NEW on
-   * its own output 0. They land at vout 2..2+count-1; change stays at vout 1.
+   * Envelope C: mint one sibling NFT per tape hop in the same (genesis) category,
+   * each under its own hop lock and holding the OLD PAA1, which cqz reads at input
+   * 0. They land at vout 2..; change stays at vout 1.
    */
-  siblingNfts?: {
-    count: number;
-    lockingBytecode: Uint8Array;
-    satsEach?: bigint;
-    /**
-     * Option A' (FRI10-BATCH-EXIT.md): mint sibling i carrying the intermediate
-     * nullifier root R_i instead of the shared OLD PAA1, so hop i can advance
-     * R_i -> R_{i+1} with its own note-auth kernel. Omit for FRI9, where every
-     * sibling carries the same commitment and the tape moves no root.
-     */
-    commitments?: readonly Uint8Array[];
-  };
-  /**
-   * Envelope C's pay hop runs 4 slots but still carries a note-auth kernel, so its
-   * pool lock must expect one. Genesis commits the lock, so it has to be set here
-   * too or the successor cannot spend what genesis created.
-   */
-  forceNoteAuth?: boolean;
-  /** Envelope C: pin the terminal tape tip lock into the pool covenant here, at
-   * genesis, so the pay hop cannot spend a tip committed to another digest. */
-  tapeTipLock?: Uint8Array;
-  /**
-   * Option A' (FRI10-BATCH-EXIT.md): pin the batch's landing root R_N into the
-   * pool covenant. Genesis is the only place this can be committed, since the
-   * covenant is what the pool NFT is locked to.
-   */
-  finalNfRoot?: Uint8Array;
+  siblingNfts?: { lockingBytecodes: readonly Uint8Array[]; satsEach?: bigint };
+  /** Envelope C: pin the last hop's `done` token and the proof digest at genesis. */
+  tape?: TapePin;
   /**
    * Option B: the per-note step-kernel locks the successor will carry. Genesis
    * commits the covenant, so the same list has to be known here or the
@@ -209,24 +183,13 @@ export function compileCovenantSpend(args: {
   const lockKind = args.lockKind ?? "p2sh32";
   const slotKernels = args.slotKernels ?? SLOT_KERNEL_COUNT_CONSENSUS;
   const wantBool = args.booleanity ?? args.envelope === "consensus";
-  const omitNoteAuth = args.envelope !== "consensus" && slotKernels > SLOT_KERNEL_COUNT && !args.forceNoteAuth;
   const c = compiler();
   const data = { keys: { privateKeys: { key: privateKeyOf(args.wallet) } } };
-  const siblingCount = args.siblingNfts?.count ?? 0;
+  const siblingLocks = args.siblingNfts?.lockingBytecodes ?? [];
+  const siblingCount = siblingLocks.length;
   // A token output with a 128-byte commitment is ~210 B, so BCH dust is
   // ~3*(210+148) = ~1074 sats. 1000 drew "dust (code 64)" at genesis.
   const siblingSats = args.siblingNfts?.satsEach ?? 3_000n;
-  const siblingCommitments = args.siblingNfts?.commitments;
-  if (siblingCommitments) {
-    if (siblingCommitments.length !== siblingCount) {
-      throw new Error(
-        `sibling commitments ${siblingCommitments.length} != count ${siblingCount}`,
-      );
-    }
-    for (const [i, sc] of siblingCommitments.entries()) {
-      if (sc.length !== 128) throw new Error(`sibling commitment ${i} must be 128 bytes`);
-    }
-  }
   // A 128-byte-commitment token output is ~170 B; 1200 only covers the base tx.
   const fee = 1_200n + BigInt(siblingCount) * 200n;
   const value = utxoValueFor(args.state);
@@ -257,12 +220,9 @@ export function compileCovenantSpend(args: {
         lockingBytecode: lockOf(
           lockKind,
           slotKernels,
-          args.forceNoteAuth ?? false,
-          args.tapeTipLock,
-          args.finalNfRoot,
+          args.tape,
           args.stepLocks ?? [],
           wantBool,
-          omitNoteAuth,
         ),
         valueSatoshis: value,
         token: {
@@ -275,15 +235,15 @@ export function compileCovenantSpend(args: {
         lockingBytecode: { compiler: c, script: "lock", data },
         valueSatoshis: change,
       },
-      ...Array.from({ length: siblingCount }, (_, i) => ({
-        lockingBytecode: args.siblingNfts!.lockingBytecode,
+      ...siblingLocks.map((lockingBytecode) => ({
+        lockingBytecode,
         valueSatoshis: siblingSats,
         token: {
           amount: 0n,
           category: hexToBin(args.utxo.tx_hash),
           nft: {
             capability: "mutable" as const,
-            commitment: args.siblingNfts!.commitments?.[i] ?? commitment,
+            commitment,
           },
         },
       })),
@@ -327,7 +287,7 @@ export function compileCovenantSuccessor(args: {
   extraPayouts?: Array<{ lockingBytecode: Uint8Array; sats: bigint }>;
   /** Last output (fee change). Default is a fresh P2PKH, not the funder. */
   changeLockingBytecode?: Uint8Array;
-  /** Envelope C: spend the tape tip so a missing/wrong hop rejects the pay tx. */
+  /** Envelope C: the previous hop's `done` token. */
   tapeUtxo?: { tx_hash: string; tx_pos: number; value: number };
   /** When false, input 0 is an AIR carrier (tape hop), not the pool. */
   includePool?: boolean;
@@ -341,17 +301,6 @@ export function compileCovenantSuccessor(args: {
   note?: Note;
   /** Change note when the withdraw appends. */
   change?: Note;
-  /** Match a genesis locked with forceNoteAuth (envelope C pay hop). */
-  forceNoteAuth?: boolean;
-  /**
-   * Option A' (FRI10-BATCH-EXIT.md): this hop's own note walk. A batch spreads N
-   * notes across N tape hops, and the published proof's single `auth` describes
-   * only the first, so each hop past the first must supply its own index+path.
-   * Omit for FRI9, which reads the walk out of the proof.
-   */
-  noteSpent?: { index: number; path: Uint8Array[] };
-  /** Option A': must equal what genesis pinned, or the pool lock will not match. */
-  finalNfRoot?: Uint8Array;
   /**
    * Option B (note-auth-step-kernel.ts): walk N notes in THIS transaction, one
    * step kernel per note, appended after the slots. The audited single-note
@@ -359,27 +308,13 @@ export function compileCovenantSuccessor(args: {
    * what a batch cannot satisfy. The covenant pins each step lock by index, so
    * genesis must have been compiled with the same list.
    */
-  stepSpends?: ReadonlyArray<{
-    note: Note;
-    index: number;
-    path: Uint8Array[];
-    rIn: Uint8Array;
-    rOut: Uint8Array;
-    /** Previous step's nullifier. Steps run in strictly increasing nullifier
-     *  order, which is what makes a duplicate note unsatisfiable on chain.
-     *  Build these with `stepPlan`, which sorts and rejects duplicates. */
-    prevNf?: Uint8Array;
-  }>;
-  /**
-   * Tape tip lock chain (C-BINDING). When present the tape tip is a P2SH32
-   * covenant rather than a P2PKH: spend it with `tapeTipRedeem`, and a tape hop
-   * must recreate `tapeTipNextLock` at output 1. The chain is counted, so hops
-   * cannot be skipped and the digest cannot be swapped.
-   */
-  tapeTipRedeem?: Uint8Array;
-  tapeTipNextLock?: Uint8Array;
-  /** Terminal tip lock the pool covenant pins (pay hop only). */
-  tapeTipLock?: Uint8Array;
+  stepSpends?: readonly StepSpec[];
+  /** Tape hop: input 0's covenant and the lock its token moves to. */
+  tapeHop?: { redeem: Uint8Array; doneLock: Uint8Array };
+  /** Redeem of the previous hop's `done` output, spent as the last input. */
+  tapeDoneRedeem?: Uint8Array;
+  /** What the pool covenant pins (pay hop only). */
+  tape?: TapePin;
   /** Envelope B SHA-in-C kernels. Default on when envelope is consensus. */
   booleanity?: boolean;
   /** Envelope C: one booleanity kernel on a tape hop (`start` is 0..2). */
@@ -388,7 +323,7 @@ export function compileCovenantSuccessor(args: {
   const lockKind = args.lockKind ?? "p2sh32";
   const slotKernels =
     args.slotKernels ?? SLOT_KERNEL_COUNT_CONSENSUS;
-  const occupancyA = args.envelope !== "consensus" && slotKernels > SLOT_KERNEL_COUNT && !args.forceNoteAuth;
+  const occupancyA = args.envelope !== "consensus" && slotKernels > SLOT_KERNEL_COUNT;
   const wantBool = args.booleanity ?? args.envelope === "consensus";
   const boolStart = args.booleanitySlice?.start ?? 0;
   const boolN = args.booleanitySlice?.count ?? booleanityKernelCount(slotKernels, wantBool);
@@ -399,39 +334,30 @@ export function compileCovenantSuccessor(args: {
   const depositNeed = net > 0n ? net : 0n;
   const userFee = Boolean(args.feeUtxo);
   const tape = Boolean(args.tapeUtxo);
-  // Option A': a tape hop may carry its own note-auth kernel when a note is
-  // supplied. FRI9 tape hops pass none, so this stays false for them.
   const stepSpends = args.stepSpends ?? [];
   const stepN = stepSpends.length;
   if (args.statement) {
     const spentNotes = Number(
       args.statement.newState.withdrawalCount - args.statement.oldState.withdrawalCount,
     );
-    if (spentNotes > 1 && stepN !== spentNotes) {
+    if (args.includePool !== false && spentNotes > 1 && stepN !== spentNotes) {
       throw new Error(
         `H1: ${spentNotes}-note withdraw requires ${spentNotes} step kernels (got ${stepN}); extras in verifyFri are not a B successor`,
       );
     }
   }
-  const stepLocks = stepSpends.map((sp) =>
-    compileNoteAuthStepLockP2sh32(sp.rIn, sp.rOut, sp.prevNf ?? new Uint8Array(32)),
-  );
+  const stepLocks = stepSpends.map(compileNoteAuthStepLockP2sh32);
   // A batch drops the audited kernel: one SHA256(old || nf) == new step cannot
   // express N insertions, and the step kernels do that job instead.
-  const wantNote =
-    occupancyA || stepN > 0
-      ? false
-      : args.includePool !== false
-        ? includeNoteAuth(slotKernels) || Boolean(args.note)
-        : Boolean(args.note) && args.booleanitySlice === undefined;
+  // Tape hops carry proof work only: every note check runs in the pool spend.
+  const wantNote = args.includePool !== false && stepN === 0;
   if (depositNeed > 0n && !args.feeUtxo) {
     throw new Error("deposit successor needs a funder utxo for the net");
   }
   if (userFee && !args.wallet) throw new Error("fee utxo needs a wallet to sign");
-  if (tape && !args.tapeTipRedeem && !args.wallet) {
-    throw new Error("tape utxo needs a wallet to sign (or a tapeTipRedeem covenant)");
-  }
-  const signP2pkh = userFee || (tape && !args.tapeTipRedeem);
+  if (tape && !args.tapeDoneRedeem) throw new Error("tape utxo needs its done redeem");
+  if (args.includePool === false && !args.tapeHop) throw new Error("a tape hop needs its covenant");
+  const signP2pkh = userFee;
   const c = signP2pkh ? compiler() : undefined;
   const data = signP2pkh ? { keys: { privateKeys: { key: privateKeyOf(args.wallet!) } } } : undefined;
   const change =
@@ -477,14 +403,11 @@ export function compileCovenantSuccessor(args: {
       ? p2sUnlocking(undefined, carrierPacked)
       : p2sh32Unlocking(undefined, carrierPacked, {
           slotKernels,
-          forceNoteAuth: args.forceNoteAuth ?? false,
-          tapeTipLock: args.tapeTipLock,
-          finalNfRoot: args.finalNfRoot,
+          tape: args.tape,
           stepLocks,
           booleanity: wantBool,
-          omitNoteAuth: occupancyA,
         })
-    : packedAirCarrierUnlocking(packed instanceof Uint8Array ? packed : encodeAirPacked(args.statement!, decoded));
+    : new Uint8Array();
   const shards = friShardUnlockings(args.proof, { allPairGroups: foldN > 1 });
   const dummy = "44".repeat(32);
   const kernels = args.kernelUtxos ??
@@ -495,11 +418,11 @@ export function compileCovenantSuccessor(args: {
     throw new Error(`need ${FRI_KERNEL_INPUTS} FRI kernel UTXOs, got ${kernels.length}`);
   }
   // A batch drops the audited kernel, so the prefix is cqz+grind+algC = 3 even at
-  // 36 slots, where includeNoteAuth would otherwise say 4. The covenant computes
+  // 36 slots. The covenant computes
   // the same 3 (requireFriInputsAsm), and a mismatch here would shift every fold
   // and slot index by one.
   const prefixN =
-    stepN > 0 ? 3 : prefixExtraKernelCount(slotKernels, includePool, wantNote, occupancyA);
+    stepN > 0 ? 3 : prefixExtraKernelCount(includePool);
   const extraNeed = prefixN + foldN + slotN + boolN + stepN;
   const extras = [
     ...(args.extraKernels ?? [
@@ -525,9 +448,6 @@ export function compileCovenantSuccessor(args: {
       })),
     ]),
   ];
-  while (extras.length < extraNeed) {
-    extras.push({ tx_hash: dummy, tx_pos: 10 + extras.length, value: 1000 });
-  }
   if (extras.length !== extraNeed) {
     throw new Error(`need ${extraNeed} extra kernel UTXOs, got ${extras.length}`);
   }
@@ -535,9 +455,7 @@ export function compileCovenantSuccessor(args: {
   const foldPins = boolN > 0 ? foldBooleanityPins(boolInput0, boolStart, boolN) : [];
   if (wantNote) {
     if (!args.note) throw new Error("note-auth kernel needs the opened note (not the OTP-masked proof field)");
-    if (!args.noteSpent && !args.statement) {
-      throw new Error("note-auth kernel needs the statement (or an explicit noteSpent walk)");
-    }
+    if (!args.statement) throw new Error("note-auth kernel needs the statement");
   }
 
   const airPacked =
@@ -557,11 +475,7 @@ export function compileCovenantSuccessor(args: {
         outpointIndex: args.carrierUtxo?.tx_pos ?? 0,
         outpointTransactionHash: hexToBin(args.carrierUtxo?.tx_hash ?? "aa".repeat(32)),
         sequenceNumber: 0xffffffff,
-        unlockingBytecode: packedAirCarrierUnlocking(
-          carrierPacked instanceof Uint8Array && carrierPacked.length >= AIR_PACKED_SIZE
-            ? carrierPacked
-            : (airPacked ?? new Uint8Array(AIR_PACKED_SIZE)),
-        ),
+        unlockingBytecode: tapeHopUnlocking(p2sUnlocking(undefined, carrierPacked), args.tapeHop!.redeem),
       };
   const baseInputs = [
       in0,
@@ -602,23 +516,13 @@ export function compileCovenantSuccessor(args: {
               outpointIndex: extras[includePool ? 3 : 1]!.tx_pos,
               outpointTransactionHash: hexToBin(extras[includePool ? 3 : 1]!.tx_hash),
               sequenceNumber: 0xffffffff,
-              // Option A': a batch hop supplies its own note's walk, since the
-              // published proof's single `auth` covers only the first spent note.
-              unlockingBytecode: args.noteSpent
-                ? noteAuthKernelUnlocking({
-                    note: args.note!,
-                    change: args.change,
-                    spentIndex: args.noteSpent.index,
-                    spentPath: args.noteSpent.path,
-                    createdIndex: 0,
-                    createdPath: [],
-                  })
-                : noteAuthUnlockingFromProof({
-                    note: args.note!,
-                    change: args.change,
-                    proof: args.proof,
-                    statement: args.statement!,
-                  }),
+              unlockingBytecode: noteAuthUnlockingFromProof({
+                shaBit: boolN > 0,
+                note: args.note!,
+                change: args.change,
+                proof: args.proof,
+                statement: args.statement!,
+              }),
             },
           ]
         : []),
@@ -664,10 +568,7 @@ export function compileCovenantSuccessor(args: {
         outpointIndex: extras[prefixN + foldN + slotN + boolN + i]!.tx_pos,
         outpointTransactionHash: hexToBin(extras[prefixN + foldN + slotN + boolN + i]!.tx_hash),
         sequenceNumber: 0xffffffff,
-        unlockingBytecode: noteAuthStepUnlocking({
-          ...sp,
-          poolInstanceId: args.statement?.oldState.poolInstanceId,
-        }),
+        unlockingBytecode: noteAuthStepUnlocking(sp),
       })),
       ...(userFee && args.feeUtxo && c && data
         ? [
@@ -684,30 +585,13 @@ export function compileCovenantSuccessor(args: {
             },
           ]
         : []),
-      ...(tape && args.tapeUtxo && args.tapeTipRedeem
+      ...(args.tapeUtxo && args.tapeDoneRedeem
         ? [
             {
               outpointIndex: args.tapeUtxo.tx_pos,
               outpointTransactionHash: hexToBin(args.tapeUtxo.tx_hash),
               sequenceNumber: 0xffffffff,
-              // P2SH32 covenant spend: the redeem is the whole unlocking. No
-              // signature, so the tip must stay tokenless (a token-carrying tip
-              // changes the sighash and broke P2PKH signing with NULLFAIL).
-              unlockingBytecode: tapeTipUnlocking(args.tapeTipRedeem),
-            },
-          ]
-        : tape && args.tapeUtxo && c && data
-        ? [
-            {
-              outpointIndex: args.tapeUtxo.tx_pos,
-              outpointTransactionHash: hexToBin(args.tapeUtxo.tx_hash),
-              sequenceNumber: 0xffffffff,
-              unlockingBytecode: {
-                compiler: c,
-                script: "unlock",
-                data,
-                valueSatoshis: BigInt(args.tapeUtxo.value),
-              },
+              unlockingBytecode: tapeDoneUnlocking(args.tapeDoneRedeem),
             },
           ]
         : []),
@@ -718,12 +602,9 @@ export function compileCovenantSuccessor(args: {
         lockingBytecode: lockOf(
           lockKind,
           slotKernels,
-          args.forceNoteAuth ?? false,
-          args.tapeTipLock,
-          args.finalNfRoot,
+          args.tape,
           stepLocks,
           wantBool,
-          occupancyA,
         ),
         valueSatoshis: value,
         token: {
@@ -744,13 +625,10 @@ export function compileCovenantSuccessor(args: {
     ]
     : [
         {
-          // Output 0 carries the pool category with the NEW commitment: cqz's
-          // bindPackedStmtToPaa1Asm reads OP_OUTPUTTOKENCOMMITMENT <0>, and a
-          // tokenless output makes that an empty item so OP_SPLIT <64> fails.
-          // Input 0 is a mutable sibling holding OLD, so mutating it to NEW is a
-          // legal CashTokens move and needs no minting capability. Nothing spends
-          // this output again; each sibling is consumed once.
-          lockingBytecode: p2pkhLockingOf(args.wallet ?? createLabWallet()),
+          // The only output. It carries the NEW commitment because cqz reads
+          // OP_OUTPUTTOKENCOMMITMENT <0>, and its token is what proves to the next
+          // spend that this hop ran.
+          lockingBytecode: args.tapeHop!.doneLock,
           valueSatoshis: TAPE_HOP_OUT_SATS,
           token: {
             amount: 0n,
@@ -758,20 +636,32 @@ export function compileCovenantSuccessor(args: {
             nft: { capability: "mutable" as const, commitment },
           },
         },
-        {
-          // Output 1 is the tape tip the next hop spends, deliberately tokenless.
-          // A token-carrying UTXO changes the sighash preimage and breaks the
-          // P2PKH path with NULLFAIL. With the binding covenant in use this is
-          // the next lock in the counted chain, so the digest propagates.
-          lockingBytecode:
-            args.tapeTipNextLock ?? p2pkhLockingOf(args.wallet ?? createLabWallet()),
-          valueSatoshis: TAPE_HOP_OUT_SATS,
-        },
       ];
   const generated = generateTransaction({ version: 2, locktime: 0, inputs: baseInputs, outputs });
   if (!generated.success) {
     throw new Error(`covenant successor: ${JSON.stringify(generated.errors).slice(0, 500)}`);
   }
+  // The owner signs once every outpoint and output is final.
+  const kernel0 = 1 + FRI_KERNEL_INPUTS;
+  if (wantNote) {
+    signNoteInput({
+      transaction: generated.transaction,
+      inputIndex: kernel0 + 3,
+      valueSatoshis: BigInt(extras[3]!.value),
+      redeem: compileNoteAuthKernel(boolN > 0),
+      ownerSecret: args.note!.ownerSecret,
+    });
+  }
+  const step0 = prefixN + foldN + slotN + boolN;
+  stepSpends.forEach((sp, i) =>
+    signNoteInput({
+      transaction: generated.transaction,
+      inputIndex: kernel0 + step0 + i,
+      valueSatoshis: BigInt(extras[step0 + i]!.value),
+      redeem: compileNoteAuthStepKernel(sp),
+      ownerSecret: sp.note.ownerSecret,
+    }),
+  );
   const raw = encodeTransaction(generated.transaction);
   const poolUnlock = generated.transaction.inputs[0]!.unlockingBytecode.length;
   return measureOf(raw, poolUnlock, args.proof, lockKind);
@@ -787,11 +677,12 @@ export function measureCovenantSpend(state: AnyAmountState, proof: Uint8Array, l
   });
 }
 
-export function measureGenesisAndSuccessor(state: AnyAmountState, next: AnyAmountState, proof: Uint8Array): {
+export function measureGenesisAndSuccessor(statement: PoolStatement, proof: Uint8Array, note: Note, change?: Note): {
   genesisP2sh32: MeasuredTx;
   genesisP2s: MeasuredTx;
   successorP2sh32: MeasuredTx;
 } {
+  const state = statement.oldState;
   const wallet = createLabWallet();
   const genesisP2sh32 = compileCovenantSpend({
     wallet,
@@ -817,8 +708,11 @@ export function measureGenesisAndSuccessor(state: AnyAmountState, next: AnyAmoun
       category: hexToBin("11".repeat(32)),
       commitment: encodePublicPaa1(state),
     },
-    newState: next,
+    newState: statement.newState,
     proof,
+    statement,
+    note,
+    change,
     lockKind: "p2sh32",
   });
   return { genesisP2sh32, genesisP2s, successorP2sh32 };
@@ -871,12 +765,11 @@ export function compileFundVerifierKernels(
   kernelSats = 1_000,
   slotKernels = SLOT_KERNEL_COUNT,
   feeCoinSats: bigint = successorFeeCoinSats("standard"),
-  forceNoteAuth = false,
   /** Option B: one carrier per step kernel, funded after the slots. When these
    *  are present the audited note-auth carrier is NOT funded, matching what the
    *  covenant expects (requireFriInputsAsm drops it for a batch). */
   stepLocks: readonly Uint8Array[] = [],
-  /** Occupancy envelope A: 6 fused folds, no note-auth, no booleanity kernels. */
+  /** Occupancy envelope A: 6 fused folds, note-auth, no booleanity kernels. */
   occupancyA = false,
 ): {
   raw: Uint8Array;
@@ -892,17 +785,9 @@ export function compileFundVerifierKernels(
 } {
   const c = compiler();
   const data = { keys: { privateKeys: { key: privateKeyOf(wallet) } } };
-  const foldN = foldKernelCount(slotKernels);
-  const batched = stepLocks.length > 0;
-  const wantNote = !batched && includeNoteAuth(slotKernels, forceNoteAuth, occupancyA);
-  const boolN = occupancyA ? 0 : booleanityKernelCount(slotKernels);
-  const extraCount =
-    (batched ? 3 : prefixExtraKernelCount(slotKernels, true, forceNoteAuth, occupancyA)) +
-    foldN +
-    slotInputsCount(slotKernels) +
-    boolN +
-    stepLocks.length;
-  const count = FRI_KERNEL_INPUTS + extraCount;
+  const locks = poolKernelLocks({ slotKernels, booleanity: occupancyA ? false : undefined, stepLocks });
+  const count = locks.length;
+  const extraCount = count - FRI_KERNEL_INPUTS;
   // 10 FRI + bind-T + N slots is ~50 B/out; 1000 sats was under 1 sat/byte at N=36 (code 66).
   const fee = 2_000n + BigInt(count) * 80n;
   const minerPad = feeCoinSats;
@@ -928,39 +813,9 @@ export function compileFundVerifierKernels(
       },
     ],
     outputs: [
-      { lockingBytecode: compileFriQueryLockP2sh32(0), valueSatoshis: fatFri },
-      ...Array.from({ length: FRI_KERNEL_INPUTS - 1 }, (_, i) => ({
-        lockingBytecode: compileFriQueryLockP2sh32(i + 1),
-        valueSatoshis: BigInt(kernelSats),
-      })),
-      { lockingBytecode: compileCqzLockP2sh32(), valueSatoshis: BigInt(kernelSats) },
-      { lockingBytecode: compileGrindLockP2sh32(), valueSatoshis: BigInt(kernelSats) },
-      { lockingBytecode: compileAlgebraicCLockP2sh32(), valueSatoshis: BigInt(kernelSats) },
-      ...(!batched && wantNote
-        ? [{ lockingBytecode: compileNoteAuthLockP2sh32(), valueSatoshis: BigInt(kernelSats) }]
-        : []),
-      ...Array.from({ length: foldN }, (_, f) => ({
-        lockingBytecode: compileFoldLockP2sh32(
-          foldQueriesPerKernel(slotKernels),
-          f * foldQueriesPerKernel(slotKernels),
-          boolN > 0 && f === 0,
-        ),
-        valueSatoshis: BigInt(kernelSats),
-      })),
-      ...Array.from({ length: slotInputsCount(slotKernels) }, (_, i) => ({
-        lockingBytecode: compileSlotsLockP2sh32(
-          i * (slotKernels > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1),
-          slotKernels > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1,
-        ),
-        valueSatoshis: BigInt(kernelSats),
-      })),
-      ...compileBooleanityLocks().slice(0, boolN).map((lockingBytecode) => ({
+      ...locks.map((lockingBytecode, i) => ({
         lockingBytecode,
-        valueSatoshis: BigInt(kernelSats),
-      })),
-      ...stepLocks.map((lock) => ({
-        lockingBytecode: lock,
-        valueSatoshis: BigInt(kernelSats),
+        valueSatoshis: i === 0 ? fatFri : BigInt(kernelSats),
       })),
       ...tail,
     ],

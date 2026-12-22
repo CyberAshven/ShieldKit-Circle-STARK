@@ -48,6 +48,7 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: d.statement.newState,
       proof: depProof,
       statement: d.statement,
+      note,
       lockKind: "p2sh32",
     });
     const depDec = decodeTransaction(depTx.raw);
@@ -63,6 +64,7 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: d.statement.newState,
       proof: depProof,
       statement: d.statement,
+      note,
     });
     assert.equal(depVm.accepted, true, depVm.error ?? "honest deposit successor");
     const depBadVal = evaluatePoolSuccessorVm({
@@ -70,6 +72,7 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: d.statement.newState,
       proof: depProof,
       statement: d.statement,
+      note,
       outputValueSats: utxoValueFor(d.statement.newState) + 1n,
     });
     assert.equal(depBadVal.accepted, false, "mutated deposit pool value must fail");
@@ -89,6 +92,8 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: w.statement.newState,
       proof: wdProof,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       lockKind: "p2sh32",
     });
     const wdDec = decodeTransaction(wdTx.raw);
@@ -112,6 +117,8 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: w.statement.newState,
       proof: wdProof,
       statement: w.statement,
+      note,
+      change: w.created?.note,
     });
     assert.equal(wdVm.accepted, true, wdVm.error ?? "honest withdraw successor");
     const wdBadVal = evaluatePoolSuccessorVm({
@@ -119,6 +126,8 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: w.statement.newState,
       proof: wdProof,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       outputValueSats: utxoValueFor(w.statement.newState) + 1n,
     });
     assert.equal(wdBadVal.accepted, false, "mutated withdraw pool value must fail");
@@ -129,6 +138,8 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: w.statement.newState,
       proof: wdProof,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       payoutLockingBytecode: badLock,
     });
     assert.equal(wdBadPay.accepted, false, "mutated payout locking must fail");
@@ -137,6 +148,8 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: w.statement.newState,
       proof: wdProof,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       payoutValueSats: WITHDRAW_SATS + 1n,
     });
     assert.equal(wdBadPayVal.accepted, false, "mutated payout value must fail");
@@ -151,6 +164,8 @@ describe("pool UTXO reserve + withdraw payout", () => {
       newState: w.statement.newState,
       proof: wdProof,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       airPacked: recooked,
       outputValueSats: utxoValueFor(w.statement.oldState) - steal,
       payoutValueSats: steal,

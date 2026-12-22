@@ -1,19 +1,9 @@
 /**
- * What a note-auth kernel reveals on chain.
+ * What a spend reveals on chain.
  *
- * This test exists because the written claims pulled in two directions: the proof
- * one-time-pads the note preimage, and the on-chain kernel publishes it in the
- * clear. Both were true and stated separately, and nothing connected them. The
- * consequence — that a walked note is linkable to its exact deposit — was written
- * nowhere. So it is asserted here instead of described.
- *
- * These are CHARACTERISATION tests: they pin the current behaviour, including the
- * parts that are bad for privacy. If someone changes the design so the preimage
- * stops being published, these tests SHOULD fail, and the fix is to update them
- * along with STATUS.md — not to delete them.
- *
- * Applies to the audited kernel too, so envelope B and C's pay hop as landed have
- * this property. Batching multiplies it by N.
+ * The kernels open the spent note: amount, rho and the owner's PUBLIC key. The
+ * leaf was already public, so a spend always names its deposit; the opening adds
+ * the amount and rho. The owner's secret never appears.
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -21,7 +11,7 @@ import { noteAuthKernelUnlocking } from "../src/chain/note-auth-kernel.ts";
 import { noteAuthStepUnlocking, stepPlan } from "../src/chain/note-auth-step-kernel.ts";
 import { emptyState } from "../src/pool/state.ts";
 import { applyDeposit, applyBatchExit } from "../src/pool/transition.ts";
-import { IncrementalMerkle, NullifierSet, commitNote, type Note } from "../src/pool/notes.ts";
+import { IncrementalMerkle, NullifierSet, commitNote, ownerPublicKey, type Note } from "../src/pool/notes.ts";
 import { defaultInternalHash } from "../src/backends/circle/internal-hash.ts";
 import { writeI64LE } from "../src/pool/bytes.ts";
 
@@ -58,69 +48,38 @@ function pool(n: number, spend: number) {
 }
 
 describe("what a walked note reveals on chain", () => {
-  it("the AUDITED kernel does not publish amount, rho or owner", () => {
+  const assertOpened = (u: string, n: Note) => {
+    assert.equal(u.includes(hex(n.ownerSecret)), false, "the owner secret is not in the unlocking");
+    assert.equal(u.includes(hex(ownerPublicKey(n.ownerSecret))), true, "the owner public key is");
+    assert.equal(u.includes(hex(n.rho)), true, "rho is");
+    assert.equal(u.includes(hex(writeI64LE(n.amountSats))), true, "the amount is");
+  };
+
+  it("the single-note kernel opens amount, rho and owner key, never the secret", () => {
     const { b } = pool(4, 1);
     const sp = b.spent[0]!;
-    const u = hex(
-      noteAuthKernelUnlocking({
-        note: sp.note,
-        spentIndex: sp.index,
-        spentPath: sp.path,
-        createdIndex: 0,
-        createdPath: [],
-      }),
-    );
-    assert.equal(u.includes(hex(sp.note.rho)), false, "rho is not in unlocking");
-    assert.equal(u.includes(hex(sp.note.ownerSecret)), false, "owner is not in unlocking");
-    assert.equal(u.includes(hex(writeI64LE(sp.note.amountSats))), false, "amount is not in unlocking");
-  });
-
-  it("the STEP kernel does not publish amount, rho or owner", () => {
-    const { b } = pool(4, 1);
-    const plan = stepPlan({
-      oldNfRoot: b.statement.oldState.nullifierRoot,
-      poolInstanceId: b.statement.oldState.poolInstanceId,
-      spends: b.spent.map((s) => ({ note: s.note, index: s.index, path: s.path })),
+    const u = noteAuthKernelUnlocking({
+      note: sp.note,
+      spentIndex: sp.index,
+      spentPath: sp.path,
+      createdIndex: 0,
+      createdPath: [],
     });
-    const u = hex(
-      noteAuthStepUnlocking({ ...plan.spends[0]!, poolInstanceId: b.statement.oldState.poolInstanceId }),
-    );
-    const n = plan.spends[0]!.note;
-    assert.equal(u.includes(hex(n.rho)), false, "rho is not in unlocking");
-    assert.equal(u.includes(hex(n.ownerSecret)), false, "owner is not in unlocking");
-    assert.equal(u.includes(hex(writeI64LE(n.amountSats))), false, "amount is not in unlocking");
+    assertOpened(hex(u), sp.note);
   });
 
-  it("a walked note's unlocking does not contain rho/owner to match the deposit", () => {
-    const { b } = pool(6, 2);
+  it("each step kernel opens its own note only", () => {
+    const { b } = pool(6, 3);
     const plan = stepPlan({
       oldNfRoot: b.statement.oldState.nullifierRoot,
+      oldNoteRoot: b.statement.oldState.noteRoot,
       poolInstanceId: b.statement.oldState.poolInstanceId,
-      spends: b.spent.map((s) => ({ note: s.note, index: s.index, path: s.path })),
+      spends: b.spent,
     });
     for (const sp of plan.spends) {
-      const u = hex(noteAuthStepUnlocking({ ...sp, poolInstanceId: b.statement.oldState.poolInstanceId }));
-      assert.equal(u.includes(hex(sp.note.rho)), false);
-      assert.equal(u.includes(hex(sp.note.ownerSecret)), false);
-    }
-  });
-
-  it("batching does not put N owners into N unlockings", () => {
-    for (const n of [1, 3]) {
-      const { b } = pool(6, n);
-      const plan = stepPlan({
-        oldNfRoot: b.statement.oldState.nullifierRoot,
-        poolInstanceId: b.statement.oldState.poolInstanceId,
-        spends: b.spent.map((s) => ({ note: s.note, index: s.index, path: s.path })),
-      });
-      for (const s of plan.spends) {
-        assert.equal(
-          hex(noteAuthStepUnlocking({ ...s, poolInstanceId: b.statement.oldState.poolInstanceId })).includes(
-            hex(s.note.ownerSecret),
-          ),
-          false,
-        );
-      }
+      const u = hex(noteAuthStepUnlocking(sp));
+      assertOpened(u, sp.note);
+      for (const other of plan.spends) if (other !== sp) assert.equal(u.includes(hex(other.note.rho)), false);
     }
   });
 

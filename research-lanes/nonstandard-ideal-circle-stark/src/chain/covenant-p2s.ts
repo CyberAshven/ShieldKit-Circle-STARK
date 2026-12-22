@@ -5,8 +5,8 @@ import { AIR_PACKED_SIZE, compileCqzLockP2sh32, compileSlotsLockP2sh32, SLOT_KER
 import { compileFoldLockP2sh32, foldBooleanityPins, foldKernelCount, foldQueriesPerKernel, slotInputsCount } from "./fold-kernel.ts";
 import { compileGrindLockP2sh32 } from "./grind-kernel.ts";
 import { compileAlgebraicCLockP2sh32 } from "./algebraic-c-kernel.ts";
-import { compileNoteAuthLockP2sh32, includeNoteAuth, prefixExtraKernelCount } from "./note-auth-kernel.ts";
-import { booleanityKernelCount } from "./booleanity-kernel.ts";
+import { compileNoteAuthLockP2sh32, prefixExtraKernelCount } from "./note-auth-kernel.ts";
+import { booleanityKernelCount, compileBooleanityLocks } from "./booleanity-kernel.ts";
 import {
   EXTRACT_INSTANCE,
   EXTRACT_RESERVE_NUM,
@@ -15,7 +15,7 @@ import {
   encodeWalkSteps,
 } from "./note-merkle.ts";
 import { STATE_BASE_SATS } from "../pool/state.ts";
-import { sha256 } from "../pool/bytes.ts";
+import { concatBytes, sha256 } from "../pool/bytes.ts";
 import { AIR_OFF_PAYOUT, extractCellAsm } from "./air-cqz.ts";
 
 /**
@@ -26,6 +26,9 @@ import { AIR_OFF_PAYOUT, extractCellAsm } from "./air-cqz.ts";
  * OP_SIZE leaves the commitment on the stack — OP_DROP it or the successor
  * fails with "Extra items left on stack" (seen on Chipnet against 0adce2ca…).
  *
+ * The pool is input 0. Every kernel reads the pool through index 0, so a pool
+ * spent at another index would leave them checking someone else's coin.
+ *
  * Output-0's 128-byte PAA1 is bound: instance id, noteRoot (equal or
  * incremental append), nullifierRoot (equal or SHA-256(old||nf)).
  * Unlocking: <packed AIR 1704> [<redeem>]. Envelope B (and C pay hop) adds a
@@ -35,6 +38,8 @@ import { AIR_OFF_PAYOUT, extractCellAsm } from "./air-cqz.ts";
  * payout lock+value (not only output 1) and withdrawalCount delta = payout count.
  */
 export const FIVE_POINT_PAA1 = `
+OP_INPUTINDEX
+OP_0 OP_NUMEQUALVERIFY
 OP_0 OP_OUTPUTBYTECODE
 OP_INPUTINDEX OP_UTXOBYTECODE
 OP_EQUALVERIFY
@@ -53,93 +58,18 @@ OP_0 OP_OUTPUTTOKENCOMMITMENT
 `;
 
 /**
- * `forceNoteAuth` is envelope C's pay hop: it runs 4 slots (so
- * `includeNoteAuth(4)` is false) but still carries a note-auth kernel because an
- * opened note is supplied. Without this the covenant checks index 14 for the fold
- * lock, finds note-auth, and OP_EQUALVERIFY fails - every later index is shifted
- * by one too. Default false keeps A and B byte-identical.
+ * Every verifier input, pinned by position: the locks are concatenated in input
+ * order and compared by hash, which keeps N step locks inside the pool's 10 KB
+ * unlocking. The list always holds a note check: the note-auth kernel, or one step
+ * kernel per note for a batch.
  */
-function requireFriInputsAsm(
-  slotKernels = SLOT_KERNEL_COUNT,
-  forceNoteAuth = false,
-  /**
-   * Option B (note-auth-step-kernel.ts): one lock per note, pinned by index
-   * after the slots. Unpinned they would be unobserved - a prover could simply
-   * omit them - which is the trap plain option A fell into. When steps are
-   * present the audited single-note kernel is NOT included: its one
-   * SHA256(oldRoot || nf) == newRoot step is exactly what a batch cannot
-   * satisfy. Empty for FRI9, which keeps the layout byte-identical.
-   */
-  stepLocks: readonly Uint8Array[] = [],
-  booleanity = booleanityKernelCount(slotKernels) > 0,
-  omitNoteAuth = false,
-): string {
-  const cqzHex = binToHex(compileCqzLockP2sh32());
-  const grindHex = binToHex(compileGrindLockP2sh32());
-  const algHex = binToHex(compileAlgebraicCLockP2sh32());
-  const foldN = foldKernelCount(slotKernels);
-  const foldQ = foldQueriesPerKernel(slotKernels);
-  const slotN = slotInputsCount(slotKernels);
-  const prefix = 1 + FRI_KERNEL_INPUTS;
-  const batched = stepLocks.length > 0;
-  const extraN = batched ? 3 : prefixExtraKernelCount(slotKernels, true, forceNoteAuth, omitNoteAuth);
-  const boolN = booleanity ? booleanityKernelCount(slotKernels, true) : 0;
-  const lines = [
-    "OP_TXINPUTCOUNT",
-    `<${prefix + extraN + foldN + slotN + boolN + stepLocks.length}>`,
-    "OP_GREATERTHANOREQUAL",
-    "OP_VERIFY",
-  ];
-  for (let i = 1; i <= FRI_KERNEL_INPUTS; i += 1) {
-    const lockHex = binToHex(compileFriQueryLockP2sh32(i - 1));
-    lines.push(`<${i}>`, "OP_UTXOBYTECODE", `<0x${lockHex}>`, "OP_EQUALVERIFY");
-  }
-  lines.push(`<${prefix}>`, "OP_UTXOBYTECODE", `<0x${cqzHex}>`, "OP_EQUALVERIFY");
-  lines.push(`<${prefix + 1}>`, "OP_UTXOBYTECODE", `<0x${grindHex}>`, "OP_EQUALVERIFY");
-  lines.push(`<${prefix + 2}>`, "OP_UTXOBYTECODE", `<0x${algHex}>`, "OP_EQUALVERIFY");
-  if (!batched && includeNoteAuth(slotKernels, forceNoteAuth, omitNoteAuth)) {
-    const noteHex = binToHex(compileNoteAuthLockP2sh32());
-    lines.push(`<${prefix + 3}>`, "OP_UTXOBYTECODE", `<0x${noteHex}>`, "OP_EQUALVERIFY");
-  }
-  const boolInput0 = prefix + extraN + foldN + slotN;
-  const fold0Pins = booleanity && boolN > 0 ? foldBooleanityPins(boolInput0, 0, boolN) : [];
-  for (let f = 0; f < foldN; f += 1) {
-    const foldHex = binToHex(compileFoldLockP2sh32(foldQ, f * foldQ, f === 0 ? fold0Pins : []));
-    lines.push(
-      `<${prefix + extraN + f}>`,
-      "OP_UTXOBYTECODE",
-      `<0x${foldHex}>`,
-      "OP_EQUALVERIFY",
-    );
-  }
-  for (let i = 0; i < slotN; i += 1) {
-    const slotsHex = binToHex(compileSlotsLockP2sh32(i * (slotKernels > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1), slotKernels > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1));
-    lines.push(
-      `<${prefix + extraN + foldN + i}>`,
-      "OP_UTXOBYTECODE",
-      `<0x${slotsHex}>`,
-      "OP_EQUALVERIFY",
-    );
-  }
-  // Booleanity locks are pinned by fold 0 (pool redeem is already at the
-  // leftover+packed unlocking cap). Count still binds: TXINPUTCOUNT above.
-  // Step locks are hashed as one CAT so N pins do not blow the leftover+packed
-  // 10 KB pool unlocking. Order is the CAT order; swapping two locks changes
-  // the hash. TXINPUTCOUNT binds N.
-  if (stepLocks.length > 0) {
-    const base = prefix + extraN + foldN + slotN + boolN;
-    const cat = Buffer.concat(stepLocks.map((l) => Buffer.from(l)));
-    lines.push(`<${base}>`, "OP_UTXOBYTECODE");
-    for (let j = 1; j < stepLocks.length; j += 1) {
-      lines.push(`<${base + j}>`, "OP_UTXOBYTECODE", "OP_CAT");
-    }
-    lines.push("OP_SHA256", `<0x${binToHex(sha256(cat))}>`, "OP_EQUALVERIFY");
-  }
-  return lines.join("\n");
+function requireKernelsAsm(locks: readonly Uint8Array[]): string {
+  return `
+OP_TXINPUTCOUNT <${locks.length}> OP_GREATERTHAN OP_VERIFY
+${locks.map((_, i) => `<${i + 1}> OP_UTXOBYTECODE${i === 0 ? "" : " OP_CAT"}`).join("\n")}
+OP_HASH256 <0x${binToHex(hash256(concatBytes(...locks)))}> OP_EQUALVERIFY
+`;
 }
-
-/** Inputs 1..FRI_KERNEL_INPUTS must be the batch FRI kernel. Extra fee inputs may follow. */
-export const REQUIRE_FRI_INPUTS = requireFriInputsAsm();
 
 /** Bind new PAA1 cell. B note-auth kernel walks membership/nullifier; A does not. */
 export const BIND_PAA1 = `
@@ -304,56 +234,63 @@ OP_DROP
 OP_FROMALTSTACK
 `;
 
+/**
+ * Every verifier lock a pool spend carries after input 0, in input order. Funding,
+ * pre-flight and tests read this list; the covenant pins the same one.
+ */
+export function poolKernelLocks(opts?: {
+  slotKernels?: number;
+  booleanity?: boolean;
+  stepLocks?: readonly Uint8Array[];
+}): Uint8Array[] {
+  const slots = opts?.slotKernels ?? SLOT_KERNEL_COUNT;
+  const steps = opts?.stepLocks ?? [];
+  const boolN = booleanityKernelCount(slots, opts?.booleanity ?? booleanityKernelCount(slots) > 0);
+  const foldN = foldKernelCount(slots);
+  const foldQ = foldQueriesPerKernel(slots);
+  const slotN = slotInputsCount(slots);
+  const perSlot = slots > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1;
+  const prefixN = steps.length > 0 ? 3 : prefixExtraKernelCount();
+  const pins = boolN > 0 ? foldBooleanityPins(1 + FRI_KERNEL_INPUTS + prefixN + foldN + slotN, 0, boolN) : [];
+  return [
+    ...Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => compileFriQueryLockP2sh32(i)),
+    compileCqzLockP2sh32(),
+    compileGrindLockP2sh32(),
+    compileAlgebraicCLockP2sh32(),
+    ...(steps.length > 0 ? [] : [compileNoteAuthLockP2sh32(boolN > 0)]),
+    ...Array.from({ length: foldN }, (_, f) => compileFoldLockP2sh32(foldQ, f * foldQ, f === 0 ? pins : [])),
+    ...Array.from({ length: slotN }, (_, i) => compileSlotsLockP2sh32(i * perSlot, perSlot)),
+    ...compileBooleanityLocks().slice(0, boolN),
+    ...steps,
+  ];
+}
+
+export type TapePin = { doneLock: Uint8Array; digest: Uint8Array };
+
 export function compilePoolCovenant(opts?: {
   slotKernels?: number;
-  forceNoteAuth?: boolean;
   /**
-   * Envelope C: require the last input (the tape tip) to carry exactly this
-   * locking bytecode - the terminal link L(digest, tapeN). Without it the pay hop
-   * could spend a tip committed to another digest and the tape would bind nothing
-   * to this statement. Depends only on the digest, so no cycle with the tip
-   * covenant. See C-BINDING.md.
+   * Envelope C: the last input must be the last tape hop's `done` token, and this
+   * spend must carry the proof those hops checked. See tape-tip.ts.
    */
-  tapeTipLock?: Uint8Array;
-  /**
-   * Option A' (FRI10-BATCH-EXIT.md): require output-0's nullifierRoot to be
-   * exactly this. Closes the batch chain — the tape hops each prove one honest
-   * step R_i -> R_{i+1} under their own root-pinned tip
-   * (`tapeTipRedeemChainWithRoots`), and this pins the pool's landing point R_N.
-   *
-   * Needed because the note-auth kernel advances the root by exactly one step, so
-   * a single kernel cannot express an N-note batch, and nothing else constrains
-   * the root: `checkBatchSpends` (air.ts:148) does not check the fold, and AIR
-   * cells 21/22 are assigned but appear in no constraint.
-   *
-   * nullifierRoot is bytes 96..128 of the 128-byte PAA1 (state.ts:77).
-   */
-  finalNfRoot?: Uint8Array;
+  tape?: TapePin;
   /**
    * Option B: the per-note step-kernel locks this transaction must carry, in
-   * order. Pair with `finalNfRoot` so the chain they walk is anchored at both
-   * ends. Omit for FRI9.
+   * order. The first and last step anchor their roots to the pool NFT.
    */
   stepLocks?: readonly Uint8Array[];
   /** Envelope B: three occupancy booleanity kernels after the folds. Off on A. */
   booleanity?: boolean;
-  /** Envelope A occupancy: 36-query folds without the B note-auth kernel. */
-  omitNoteAuth?: boolean;
 }): Uint8Array {
-  const slots = opts?.slotKernels ?? SLOT_KERNEL_COUNT;
-  const requireTape = opts?.tapeTipLock
+  const requireTape = opts?.tape
     ? `
-OP_TXINPUTCOUNT OP_1SUB OP_UTXOBYTECODE <0x${binToHex(opts.tapeTipLock)}> OP_EQUALVERIFY`
-    : "";
-  if (opts?.finalNfRoot && opts.finalNfRoot.length !== 32) {
-    throw new Error(`finalNfRoot must be 32 bytes, got ${opts.finalNfRoot.length}`);
-  }
-  const requireFinalRoot = opts?.finalNfRoot
-    ? `
-<0> OP_OUTPUTTOKENCOMMITMENT <96> OP_SPLIT OP_NIP <0x${binToHex(opts.finalNfRoot)}> OP_EQUALVERIFY`
+OP_TXINPUTCOUNT OP_1SUB
+OP_DUP OP_UTXOBYTECODE <0x${binToHex(opts.tape.doneLock)}> OP_EQUALVERIFY
+OP_UTXOTOKENCATEGORY OP_0 OP_UTXOTOKENCATEGORY OP_EQUALVERIFY
+OP_DUP OP_HASH256 <0x${binToHex(opts.tape.digest)}> OP_EQUALVERIFY`
     : "";
   const bin = cashAssemblyToBin(
-    `${FIVE_POINT_PAA1}\n${requireFriInputsAsm(slots, opts?.forceNoteAuth ?? false, opts?.stepLocks ?? [], opts?.booleanity ?? booleanityKernelCount(slots) > 0, opts?.omitNoteAuth ?? false)}${requireTape}${requireFinalRoot}\n${BIND_PAA1}\n${DROP_LAYER_ROOTS}`,
+    `${FIVE_POINT_PAA1}\n${requireKernelsAsm(poolKernelLocks(opts))}${requireTape}\n${BIND_PAA1}\n${DROP_LAYER_ROOTS}`,
   );
   if (typeof bin === "string") throw new Error(`covenant compile: ${bin}`);
   return bin;
@@ -365,28 +302,20 @@ export function poolLockP2s(): Uint8Array {
 
 export function poolLockP2sh32(opts?: {
   slotKernels?: number;
-  forceNoteAuth?: boolean;
-  tapeTipLock?: Uint8Array;
-  /** Option A': pin output-0 nullifierRoot. See compilePoolCovenant. */
-  finalNfRoot?: Uint8Array;
+  tape?: TapePin;
   /** Option B: per-note step-kernel locks. See compilePoolCovenant. */
   stepLocks?: readonly Uint8Array[];
   booleanity?: boolean;
-  omitNoteAuth?: boolean;
 }): Uint8Array {
   return encodeLockingBytecodeP2sh32(hash256(compilePoolCovenant(opts)));
 }
 
 export function poolLockP2sFor(opts?: {
   slotKernels?: number;
-  forceNoteAuth?: boolean;
-  tapeTipLock?: Uint8Array;
-  /** Option A': pin output-0 nullifierRoot. See compilePoolCovenant. */
-  finalNfRoot?: Uint8Array;
+  tape?: TapePin;
   /** Option B: per-note step-kernel locks. See compilePoolCovenant. */
   stepLocks?: readonly Uint8Array[];
   booleanity?: boolean;
-  omitNoteAuth?: boolean;
 }): Uint8Array {
   return compilePoolCovenant(opts);
 }
@@ -465,14 +394,10 @@ export function p2sh32Unlocking(
   layerRoots?: Uint8Array[] | Uint8Array,
   opts?: {
     slotKernels?: number;
-    forceNoteAuth?: boolean;
-    tapeTipLock?: Uint8Array;
-    /** Option A': must match the lock's pin or the redeem will not hash to it. */
-    finalNfRoot?: Uint8Array;
+    tape?: TapePin;
     /** Option B: must match the lock's step pins, for the same reason. */
     stepLocks?: readonly Uint8Array[];
     booleanity?: boolean;
-    omitNoteAuth?: boolean;
   },
 ): Uint8Array {
   const redeem = pushData(compilePoolCovenant(opts));

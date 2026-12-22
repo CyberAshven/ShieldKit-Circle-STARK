@@ -4,7 +4,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { binToHex, hash256, hashTransaction, hexToBin } from "@bitauth/libauth";
+import { binToHex, hashTransaction, hexToBin } from "@bitauth/libauth";
 import { loadLabWallet } from "./wallet.ts";
 import { broadcast, connectChipnet, getTx, listUnspent } from "./electrum.ts";
 import { rpcConfigFromEnv } from "./bchn-rpc.ts";
@@ -20,17 +20,14 @@ import {
   compileChainedWithdraw,
   compileTapeFunder,
   compileTapeKernelGroups,
-  QUERIES_PER_TAPE_HOP,
+  TAPE_HOPS,
+  tapePlan,
 } from "./chained.ts";
-import { tapeTipLockChain, tapeTipLockChainWithRoots } from "./tape-tip.ts";
-import { circleFriPlugin } from "../backends/circle/plugin.ts";
 import { decodeFriProof, verifyFri } from "../backends/circle/fri.ts";
-import { mixChangedRootsAndReserve, runMixSuccessor, runBatchSuccessor } from "../pool/mix-successor.ts";
+import { mixChangedRootsAndReserve, runMixSuccessor } from "../pool/mix-successor.ts";
 import { encodePublicPaa1, utxoValueFor } from "../pool/state.ts";
 import { SLOT_KERNEL_COUNT, SLOT_KERNEL_COUNT_CONSENSUS } from "./air-cqz.ts";
-import { FRI_QUERIES } from "../backends/circle/params.ts";
-import { successorFeeCoinSats, type TxEnvelope } from "./envelope.ts";
-import { proofCargoLock } from "./proof-cargo.ts";
+import { successorFeeCoinSats, TAPE_HOP_OUT_SATS, type TxEnvelope } from "./envelope.ts";
 
 export type LandWhich = "standard" | "consensus" | "chained" | "all";
 
@@ -172,7 +169,6 @@ async function landAB(
       1_000,
       slots,
       successorFeeCoinSats(envelope),
-      false,
       [],
       envelope === "standard" && slots > SLOT_KERNEL_COUNT,
     );
@@ -232,45 +228,19 @@ async function landAB(
 async function landC(
   hops: number,
   scratch: string,
-  /**
-   * Option A' (FRI10-BATCH-EXIT.md): spend this many notes in one batch, one
-   * note-auth kernel per tape hop. 1 keeps the FRI9 single-note path exactly as
-   * it landed on 2026-08-21 - same tip chain, same covenant, same bytes.
-   */
-  batchNotes = 1,
 ): Promise<Record<string, unknown>> {
-  const tapeHopsC = Math.ceil(FRI_QUERIES / QUERIES_PER_TAPE_HOP);
-  if (batchNotes < 1 || batchNotes > tapeHopsC) {
-    throw new Error(`batchNotes ${batchNotes} must be in 1..${tapeHopsC} (one per tape hop)`);
-  }
-  const batched =
-    batchNotes > 1
-      ? runBatchSuccessor({ depositCount: Math.max(6, batchNotes), noteCount: batchNotes })
-      : undefined;
-  const mix = batched ? undefined : runMixSuccessor({ depositCount: 6, withdrawSats: 1_000n });
-  if (mix && !mixChangedRootsAndReserve(mix)) throw new Error("mix did not update roots");
-  const oldState = batched ? batched.oldState : mix!.oldState;
-  const newState = batched ? batched.newState : mix!.newState;
-  const statement = batched ? batched.statement : mix!.statement;
-  const proof = batched ? batched.proof : mix!.proof;
-  // R_0..R_tapeHops. Hops past the notes hold the root still, so the terminal
-  // value is the new state's root either way.
-  const roots = batched ? [...batched.roots] : [];
-  while (batched && roots.length < tapeHopsC + 1) roots.push(roots[roots.length - 1]!);
-  const v = mix
-    ? verifyFri(statement, decodeFriProof(proof), mix.witness)
-    : circleFriPlugin.verify(statement, proof);
+  const mix = runMixSuccessor({ depositCount: 6, withdrawSats: 1_000n });
+  if (!mixChangedRootsAndReserve(mix)) throw new Error("mix did not update roots");
+  const { oldState, newState, statement, proof } = mix;
+  const v = verifyFri(statement, decodeFriProof(proof), mix.witness);
   if (!v.ok) throw new Error(`verify: ${v.reason}`);
   const wallet = await loadLabWallet();
   const client = await connectChipnet();
   let step = "connect";
   try {
     step = "listunspent";
-    // Genesis change has to clear tape (300000) + fee (2000) + the kernel funder
-    // (19 kernels x 1000 + 100546 miner pad + 3520 fee + dust = 123612), on top of
-    // the 44000 pool output. 400000 left the funder at 52800 and threw at "kernels"
-    // with prep + genesis + split already on chain.
-    const need = 700_000;
+    // Genesis change funds the 18 sibling NFTs, the pay hop's kernels and its fee.
+    const need = 400_000;
     const utxos = await listUnspent(client, wallet.address);
     let picked = pickFunded(utxos, need);
     if (!picked) {
@@ -294,22 +264,10 @@ async function landC(
       picked = { tx_hash: split.txid, tx_pos: 0, value: need, height: 0 };
     }
     step = "genesis";
-    // Genesis is the CashToken category genesis, so it can mint the tape sibling
-    // NFTs directly - no minting-capability token needed. They hold the OLD PAA1.
-    const tapeHops = Math.ceil(FRI_QUERIES / QUERIES_PER_TAPE_HOP);
-    // The pool covenant pins the terminal tip lock, and genesis commits the pool
-    // covenant, so the digest has to be known here - before genesis, not at the
-    // tape-funder step.
-    //
-    // hash256 of the WHOLE proof, not proof.slice(0, 32). The prefix is 4 constant
-    // bytes + grindNonce + the first 24 bytes of traceRoot: statement-binding, but
-    // truncated to ~2^96. Hashing commits to every layer root, query and auth.
-    const tapeDigest = hash256(proof);
-    // Under a batch each tip also pins its hop's output root, so a hop cannot
-    // publish a root its note-auth kernel did not produce.
-    const tipChain = batched
-      ? tapeTipLockChainWithRoots(tapeDigest, roots.slice(1))
-      : tapeTipLockChain(tapeDigest, tapeHops);
+    // Genesis mints the category, so it is the only place the hop NFTs can come
+    // from. It also commits the pool lock, which pins the last hop and the proof.
+    const tape = tapePlan({ statement, proof });
+    const tapeHops = TAPE_HOPS;
     const genesis = compileCovenantSpend({
       wallet,
       utxo: picked,
@@ -318,55 +276,27 @@ async function landC(
       lockKind: "p2sh32",
       envelope: "standard",
       slotKernels: SLOT_KERNEL_COUNT,
-      // The pay hop carries a note-auth kernel at 4 slots, so the pool lock has to
-      // expect it. The lock is committed here, at genesis. Under a batch the hops
-      // carry the kernels instead and the pay hop carries none, so this flips.
-      forceNoteAuth: !batched,
-      tapeTipLock: tipChain[tapeHops],
-      // Genesis is the only place the landing root can be committed, because the
-      // covenant is what the pool NFT is locked to.
-      finalNfRoot: batched ? roots[tapeHops] : undefined,
-      siblingNfts: {
-        count: tapeHops,
-        lockingBytecode: proofCargoLock(),
-        // Sibling g carries R_g, so hop g can advance it one step.
-        commitments: batched
-          ? Array.from({ length: tapeHops }, (_, g) =>
-              encodePublicPaa1({ ...oldState, nullifierRoot: roots[g]! }),
-            )
-          : undefined,
-      },
+      tape: { doneLock: tape.doneLocks[tapeHops - 1]!, digest: tape.digest },
+      siblingNfts: { lockingBytecodes: tape.hopLocks },
     });
     const genesisTxid = (await broadcastRetry(client, genesis.raw, genesis.txid)).txid;
     await waitForTxid(client, genesisTxid);
     const tapeCarriers = Array.from({ length: tapeHops }, (_, g) => ({
       tx_hash: genesisTxid,
       tx_pos: 2 + g,
-      value: 1_000,
+      value: Number(TAPE_HOP_OUT_SATS),
     }));
-    // 300000 tape + 2000 fee + 123612 kernel funder. Below this the run dies at
-    // "kernels" instead of here, after the tape split is already broadcast.
-    if (genesis.changeValue === undefined || genesis.changeValue < 425_612) {
+    // Below this the run dies at "kernels" with genesis already on chain.
+    if (genesis.changeValue === undefined || genesis.changeValue < 125_000) {
       return { envelope: "chained", ok: false, genesis: genesisTxid, error: `change too small ${genesis.changeValue}` };
     }
-    step = "tape-funder";
-    // The tape head must be L(digest, 0) or hop 0 cannot spend it.
-    const split = compileTapeFunder({
-      wallet,
-      utxo: { tx_hash: genesisTxid, tx_pos: 1, value: genesis.changeValue },
-      tapeSats: 300_000n,
-      tapeLockingBytecode: tipChain[0],
-    });
-    const splitTxid = (await broadcastRetry(client, split.raw, split.txid)).txid;
-    await waitForTxid(client, split.txid);
     step = "kernels";
     const funded = compileFundVerifierKernels(
       wallet,
-      split.funderUtxo,
+      { tx_hash: genesisTxid, tx_pos: 1, value: genesis.changeValue },
       1_000,
       SLOT_KERNEL_COUNT,
       successorFeeCoinSats("standard"),
-      true,
     );
     const kernelTxid = (await broadcastRetry(client, funded.raw, funded.txid)).txid;
     await waitForTxid(client, kernelTxid);
@@ -397,9 +327,7 @@ async function landC(
     const chain = compileChainedWithdraw({
       wallet,
       tapeKernels: tapeGroups.groups,
-      tapeUtxo: split.tapeUtxo,
       hops,
-      digest: tapeDigest,
       proof,
       pool: {
         tx_hash: genesisTxid,
@@ -412,9 +340,8 @@ async function landC(
       statement,
       kernelUtxos: funded.fri,
       extraKernels: funded.extra,
-      note: batched ? undefined : mix!.spent.note,
-      change: batched ? undefined : mix!.witness.created?.note,
-      ...(batched ? { batch: { spends: batched.spends, roots } } : {}),
+      note: mix.spent.note,
+      change: mix.witness.created?.note,
     });
     mkdirSync(scratch, { recursive: true });
     for (const hop of chain.hops) {
@@ -473,7 +400,6 @@ async function landC(
       address: wallet.address,
       prep: prepTxid ?? null,
       genesis: genesisTxid,
-      tapeFunder: splitTxid,
       tapeKernels: tapeKernelsTxid,
       kernels: kernelTxid,
       hops: sent,

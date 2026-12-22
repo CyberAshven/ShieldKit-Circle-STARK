@@ -41,11 +41,7 @@ import { IncrementalMerkle, NullifierSet, type Note } from "../src/pool/notes.ts
 const rnd32 = () => crypto.getRandomValues(new Uint8Array(32));
 
 function leak(raw: Uint8Array, note: Note): boolean {
-  const h = Buffer.from(raw).toString("hex");
-  return (
-    h.includes(Buffer.from(note.rho).toString("hex")) ||
-    h.includes(Buffer.from(note.ownerSecret).toString("hex"))
-  );
+  return Buffer.from(raw).toString("hex").includes(Buffer.from(note.ownerSecret).toString("hex"));
 }
 
 function maxUnlock(raw: Uint8Array): { n: number; pad: number } {
@@ -111,7 +107,7 @@ describe("envelope A/B/C occupancy gating", () => {
       assert.ok(measured.txBytes > 50_000, `A occupancy packing, got ${measured.txBytes}`);
       assert.ok(u.n <= UNLOCKING_MAX_BYTES, `A unlock ${u.n}`);
       assert.equal(u.pad, 0, "no KERNEL_UNLOCK_PAD");
-      assert.equal(leak(measured.raw, note), false, "A unlocking silent");
+      assert.equal(leak(measured.raw, note), false, "A keeps the owner secret off chain");
       assert.equal(foldKernelCount(SLOT_KERNEL_COUNT_CONSENSUS) * foldQueriesPerKernel(SLOT_KERNEL_COUNT_CONSENSUS), 36);
       const vm = evaluatePoolSuccessorVm({
         oldState: w.statement.oldState,
@@ -201,8 +197,6 @@ describe("envelope A/B/C occupancy gating", () => {
     const { note, w, proof, change } = mixWithdraw();
     const chain = compileChainedWithdraw({
       wallet: createLabWallet(),
-      tapeUtxo: { tx_hash: "aa".repeat(32), tx_pos: 0, value: 400_000 },
-      digest: proof.slice(0, 32),
       proof,
       pool: {
         tx_hash: "11".repeat(32),
@@ -217,12 +211,12 @@ describe("envelope A/B/C occupancy gating", () => {
       change,
     });
     assert.ok(chain.hops.length >= 2);
-    const hop0 = decodeTransaction(chain.hops[0]!.raw);
+    const hop1 = decodeTransaction(chain.hops[1]!.raw);
     const hop3 = decodeTransaction(chain.hops[3]!.raw);
-    if (typeof hop0 === "string") throw new Error(hop0);
+    if (typeof hop1 === "string") throw new Error(hop1);
     if (typeof hop3 === "string") throw new Error(hop3);
     assert.ok(
-      hop0.inputs.length > hop3.inputs.length,
+      hop1.inputs.length > hop3.inputs.length,
       "C hops 0-2 carry B booleanity extras",
     );
     assert.ok(chain.hops[0]!.txBytes > chain.hops[3]!.txBytes, "completeness hops are larger");

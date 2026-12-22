@@ -4,20 +4,10 @@
  */
 import { createVirtualMachineBch2026, decodeTransaction } from "@bitauth/libauth";
 import { compileCovenantSuccessor } from "./covenant-spend.ts";
-import { poolLockP2sh32 } from "./covenant-p2s.ts";
+import { poolKernelLocks, poolLockP2sh32 } from "./covenant-p2s.ts";
 import { stepPlan, compileNoteAuthStepLockP2sh32 } from "./note-auth-step-kernel.ts";
-import { compileFriQueryLockP2sh32, FRI_KERNEL_INPUTS } from "./fri-kernel.ts";
-import {
-  compileCqzLockP2sh32,
-  compileSlotsLockP2sh32,
-  SLOT_KERNEL_COUNT,
-  SLOT_KERNEL_COUNT_CONSENSUS,
-  SLOTS_PER_KERNEL,
-} from "./air-cqz.ts";
-import { compileFoldLockP2sh32, foldKernelCount, foldQueriesPerKernel, slotInputsCount } from "./fold-kernel.ts";
-import { booleanityKernelCount } from "./booleanity-kernel.ts";
-import { compileGrindLockP2sh32 } from "./grind-kernel.ts";
-import { compileAlgebraicCLockP2sh32 } from "./algebraic-c-kernel.ts";
+import { FRI_KERNEL_INPUTS } from "./fri-kernel.ts";
+import { SLOT_KERNEL_COUNT, SLOT_KERNEL_COUNT_CONSENSUS } from "./air-cqz.ts";
 import { createLabWallet, p2pkhLockingOf } from "./wallet.ts";
 import { encodePublicPaa1, utxoValueFor, type AnyAmountState } from "../pool/state.ts";
 import type { Note } from "../pool/notes.ts";
@@ -56,23 +46,16 @@ export function compileBatchExitSuccessor(args: {
 } {
   const envelope: TxEnvelope = args.envelope === "chained" ? "consensus" : args.envelope;
   const slotKernels = slotsForEnvelope(envelope);
-  const folds = foldKernelCount(slotKernels);
   const plan = stepPlan({
     oldNfRoot: args.oldState.nullifierRoot,
+    oldNoteRoot: args.oldState.noteRoot,
     poolInstanceId: args.oldState.poolInstanceId,
     spends: args.spends,
   });
   const stepSpends = plan.spends;
-  const stepLocks = stepSpends.map((s) =>
-    compileNoteAuthStepLockP2sh32(s.rIn, s.rOut, s.prevNf),
-  );
-  const finalNfRoot = plan.roots[stepSpends.length]!;
-  const nExtras =
-    3 +
-    folds +
-    slotInputsCount(slotKernels) +
-    booleanityKernelCount(slotKernels, envelope === "consensus") +
-    stepSpends.length;
+  const stepLocks = stepSpends.map(compileNoteAuthStepLockP2sh32);
+  const booleanity = envelope === "consensus";
+  const kernelLocks = poolKernelLocks({ slotKernels, booleanity, stepLocks });
   const measured = compileCovenantSuccessor({
     pool: {
       tx_hash: POOL,
@@ -88,7 +71,6 @@ export function compileBatchExitSuccessor(args: {
     envelope,
     slotKernels,
     stepSpends,
-    finalNfRoot,
     extraPayouts: args.payouts.map((p) => ({ lockingBytecode: p.lockingBytecode, sats: p.sats })),
     wallet: WALLET,
     feeUtxo: { tx_hash: FEE, tx_pos: 0, value: 2_000_000 },
@@ -97,7 +79,7 @@ export function compileBatchExitSuccessor(args: {
       tx_pos: i,
       value: 1000,
     })),
-    extraKernels: Array.from({ length: nExtras }, (_, i) => ({
+    extraKernels: Array.from({ length: kernelLocks.length - FRI_KERNEL_INPUTS }, (_, i) => ({
       tx_hash: KERNEL,
       tx_pos: FRI_KERNEL_INPUTS + i,
       value: 1000,
@@ -105,10 +87,9 @@ export function compileBatchExitSuccessor(args: {
   });
   const tx = decodeTransaction(measured.raw);
   if (typeof tx === "string") throw new Error(tx);
-  const nFold = foldQueriesPerKernel(slotKernels);
   const sourceOutputs = [
     {
-      lockingBytecode: poolLockP2sh32({ slotKernels, finalNfRoot, stepLocks }),
+      lockingBytecode: poolLockP2sh32({ slotKernels, stepLocks, booleanity }),
       valueSatoshis: BigInt(utxoValueFor(args.oldState)),
       token: {
         amount: 0n,
@@ -116,23 +97,8 @@ export function compileBatchExitSuccessor(args: {
         nft: { capability: "mutable" as const, commitment: encodePublicPaa1(args.oldState) },
       },
     },
-    ...Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => ({
-      lockingBytecode: compileFriQueryLockP2sh32(i),
-      valueSatoshis: KERNEL_SATS,
-    })),
-    { lockingBytecode: compileCqzLockP2sh32(), valueSatoshis: KERNEL_SATS },
-    { lockingBytecode: compileGrindLockP2sh32(), valueSatoshis: KERNEL_SATS },
-    { lockingBytecode: compileAlgebraicCLockP2sh32(), valueSatoshis: KERNEL_SATS },
-    ...Array.from({ length: folds }, (_, f) => ({
-      lockingBytecode: compileFoldLockP2sh32(nFold, f * nFold),
-      valueSatoshis: KERNEL_SATS,
-    })),
-    ...Array.from({ length: slotKernels }, (_, i) => {
-      const n = slotKernels > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1;
-      return { lockingBytecode: compileSlotsLockP2sh32(i * n, n), valueSatoshis: KERNEL_SATS };
-    }),
-    ...stepLocks.map((l) => ({ lockingBytecode: l, valueSatoshis: KERNEL_SATS })),
-    { lockingBytecode: p2pkhLockingOf(WALLET), valueSatoshis: 1_000_000n },
+    ...kernelLocks.map((lockingBytecode) => ({ lockingBytecode, valueSatoshis: KERNEL_SATS })),
+    { lockingBytecode: p2pkhLockingOf(WALLET), valueSatoshis: 2_000_000n },
   ];
   const std = createVirtualMachineBch2026(true).verify({ transaction: tx, sourceOutputs } as never);
   return {

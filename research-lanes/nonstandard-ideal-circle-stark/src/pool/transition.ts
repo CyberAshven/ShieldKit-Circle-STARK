@@ -1,4 +1,4 @@
-import { IncrementalMerkle, NullifierSet, commitNote, freshRho, nullifierOf, type Note } from "./notes.ts";
+import { IncrementalMerkle, NullifierSet, commitNote, freshRho, nullifierOf, type Note, cmpUnsignedLe } from "./notes.ts";
 import { type AnyAmountState } from "./state.ts";
 import type { ActionKind, PoolStatement } from "./statement.ts";
 import { commitAmount, freshNetBlind } from "../amounts/hash-commit.ts";
@@ -75,7 +75,7 @@ export function applyWithdraw(
   let changeIndex: number | undefined;
   let created: { note: Note; index: number; path: Uint8Array[] } | undefined;
   const leftover = note.amountSats - withdrawSats;
-  let noteRoot = oldState.noteRoot;
+  let noteRoot = machine.notes.clear(index);
   if (leftover > 0n) {
     change = {
       amountSats: leftover,
@@ -187,7 +187,7 @@ export type BatchExitPayout = {
 export type BatchExitItem = {
   note: Note;
   index: number;
-  /** Must equal the note (full exit) so noteRoot stays put and one-auth FRI still type-checks. */
+  /** Must equal the note: a batch mints no change. */
   withdrawSats: bigint;
   payoutLocking: Uint8Array;
 };
@@ -195,7 +195,9 @@ export type BatchExitItem = {
 /**
  * One successor, many notes. Sequence +1 once. Each payout ≤ that note.
  * Sum(payouts) = −publicAmount = pool UTXO drop. Cannot spend another's note
- * or more than the reserve.
+ * or more than the reserve. Notes are spent in nullifier order, which is the
+ * order the on-chain step kernels require; each path is against the tree left
+ * by the previous spend. payouts[i] pays spent[i].
  */
 export function applyBatchExit(
   machine: PoolMachine,
@@ -212,7 +214,11 @@ export function applyBatchExit(
   const spent: Array<{ note: Note; index: number; path: Uint8Array[]; nullifier: Uint8Array }> = [];
   const payouts: BatchExitPayout[] = [];
   let reserve = oldState.reserveSats;
-  for (const item of items) {
+  const ordered = items
+    .map((item) => ({ item, nf: nullifierOf(item.note, oldState.poolInstanceId, hash) }))
+    .sort((a, b) => cmpUnsignedLe(a.nf, b.nf));
+  let noteRoot = oldState.noteRoot;
+  for (const { item, nf } of ordered) {
     if (item.withdrawSats <= 0n) throw new Error("batch-exit amount must be > 0");
     if (item.withdrawSats !== item.note.amountSats) {
       throw new Error("batch-exit is full-note only (partial would mint change)");
@@ -220,11 +226,11 @@ export function applyBatchExit(
     if (item.payoutLocking.length === 0) throw new Error("batch-exit payout locking required");
     const leaf = commitNote(item.note, hash);
     const path = machine.notes.authPath(item.index);
-    if (!IncrementalMerkle.verify(leaf, item.index, path, machine.state.noteRoot, hash)) {
+    if (!IncrementalMerkle.verify(leaf, item.index, path, noteRoot, hash)) {
       throw new Error("note not in tree");
     }
-    const nf = nullifierOf(item.note, oldState.poolInstanceId, hash);
     machine.nullifiers.add(nf);
+    noteRoot = machine.notes.clear(item.index);
     reserve -= item.withdrawSats;
     if (reserve < 0n) throw new Error("over-withdraw");
     spent.push({ note: item.note, index: item.index, path, nullifier: nf });
@@ -237,7 +243,7 @@ export function applyBatchExit(
     sequence: oldState.sequence + 1n,
     reserveSats: reserve,
     withdrawalCount: oldState.withdrawalCount + BigInt(items.length),
-    noteRoot: oldState.noteRoot,
+    noteRoot,
     nullifierRoot: machine.nullifiers.root,
   };
   const statement: PoolStatement = {

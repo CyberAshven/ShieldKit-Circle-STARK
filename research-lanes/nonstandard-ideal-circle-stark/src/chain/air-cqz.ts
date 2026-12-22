@@ -16,6 +16,7 @@
  *   1429  N table
  *   1576  FRI final (8 × QM31 = 128 B)
  */
+import { cachedKernel } from "./asm-opt.ts";
 import { cashAssemblyToBin, encodeLockingBytecodeP2sh32, hash256 } from "@bitauth/libauth";
 import { encodeStatement, type PoolStatement } from "../pool/statement.ts";
 import { encodePublicPaa1 } from "../pool/state.ts";
@@ -1558,7 +1559,7 @@ OP_1
 export const CQZ_KERNEL = BIND_T_KERNEL;
 
 export function compileCqzKernel(): Uint8Array {
-  return compileOrThrow(CQZ_KERNEL, "cqz-kernel");
+  return cachedKernel("cqz-kernel", () => compileOrThrow(CQZ_KERNEL, "cqz-kernel"));
 }
 
 export function compileCqzBind(bindAsm: string): Uint8Array {
@@ -1570,7 +1571,8 @@ export function compileCqzBind(bindAsm: string): Uint8Array {
 }
 
 export function compileSlotsKernel(slot = 0, n = 1): Uint8Array {
-  return compileOrThrow(slotsCqzAsm(slot, n), `slots-kernel-${slot}x${n}`);
+  const name = `slots-kernel-${slot}x${n}`;
+  return cachedKernel(name, () => compileOrThrow(slotsCqzAsm(slot, n), name));
 }
 
 export function compileCqzLockP2sh32(): Uint8Array {

@@ -231,7 +231,7 @@ ${lambdaFromPackedAsm()}
     const proof = proveFri(d.statement, d.witness);
     const raw = encodeFriProof(proof);
     assert.equal(verifyFri(d.statement, proof).ok, true);
-    const on = evaluateOnChainVerify(d.statement, raw);
+    const on = evaluateOnChainVerify(d.statement, raw, { note: d.note });
     assert.equal(on.stark.ok, true, on.stark.ok ? "" : on.stark.reason);
     assert.equal(on.pool.accepted, true, on.pool.error ?? "honest fold successor");
   });
@@ -283,6 +283,7 @@ ${lambdaFromPackedAsm()}
       newState: d.statement.newState,
       proof: raw,
       statement: d.statement,
+      note: d.note,
       kernelUnlockings: [cooked0, ...shards.slice(1)],
     });
     assert.equal(ev.accepted, false, "fold pair blob must equal merklized left||right");
@@ -297,6 +298,7 @@ ${lambdaFromPackedAsm()}
       newState: d.statement.newState,
       proof: raw,
       statement: d.statement,
+      note: d.note,
     });
     assert.equal(honest.accepted, true, honest.error ?? "honest control");
     const bad = evaluateWrongFoldIndex({
@@ -304,6 +306,7 @@ ${lambdaFromPackedAsm()}
       newState: d.statement.newState,
       proof: raw,
       statement: d.statement,
+      note: d.note,
     });
     assert.equal(bad.accepted, false, "unfolded / wrong-index query must fail");
     void COMMITTED_LAYERS;

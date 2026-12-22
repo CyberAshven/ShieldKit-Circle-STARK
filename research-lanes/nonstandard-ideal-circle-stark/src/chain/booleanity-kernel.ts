@@ -4,6 +4,7 @@
  * Σ α^c T_c(T_c−1) against packed nTable (booleanity C mixed into occupancy).
  * Unlocking is LDE openings — not rho/owner/amount8.
  */
+import { cachedKernel } from "./asm-opt.ts";
 import { cashAssemblyToBin, encodeLockingBytecodeP2sh32, hash256 } from "@bitauth/libauth";
 import { circleDomain } from "../backends/circle/fri.ts";
 import { defaultInternalHash, type InternalHash } from "../backends/circle/internal-hash.ts";
@@ -154,7 +155,8 @@ function compileOrThrow(asm: string, name: string): Uint8Array {
 }
 
 export function compileBooleanityKernel(queryOffset = 0): Uint8Array {
-  return compileOrThrow(booleanityKernelAsm(queryOffset), `booleanity-kernel-${queryOffset}`);
+  const name = `booleanity-kernel-${queryOffset}`;
+  return cachedKernel(name, () => compileOrThrow(booleanityKernelAsm(queryOffset), name));
 }
 
 export function compileBooleanityDataKernel(): Uint8Array {

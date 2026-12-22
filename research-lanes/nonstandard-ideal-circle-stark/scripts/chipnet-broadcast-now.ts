@@ -17,6 +17,8 @@ import { circleFriPlugin } from "../src/backends/circle/plugin.ts";
 import { mixChangedRootsAndReserve, runMixSuccessor } from "../src/pool/mix-successor.ts";
 import { encodePublicPaa1, utxoValueFor } from "../src/pool/state.ts";
 import { proofShardReport } from "../src/chain/fri-openings.ts";
+import { SLOT_KERNEL_COUNT_CONSENSUS } from "../src/chain/air-cqz.ts";
+import { successorFeeCoinSats } from "../src/chain/envelope.ts";
 
 const scratch = process.argv[2];
 const prepHint = process.argv[3];
@@ -81,14 +83,12 @@ try {
     throw new Error(`genesis change too small: ${genesis.changeValue}`);
   }
   const funder = { tx_hash: genesisTxid, tx_pos: 1, value: genesis.changeValue };
-  const funded = compileFundVerifierKernels(wallet, funder);
+  const funded = compileFundVerifierKernels(wallet, funder, 1_000, SLOT_KERNEL_COUNT_CONSENSUS, successorFeeCoinSats("standard"), [], true);
   const kernelTxid = await broadcast(client, binToHex(funded.raw));
   await sleep(2000);
 
-  const feeUtxo = { tx_hash: funded.txid, tx_pos: funded.changePos, value: funded.changeValue };
   const successor = compileCovenantSuccessor({
     wallet,
-    feeUtxo,
     pool: {
       tx_hash: genesisTxid,
       tx_pos: 0,
@@ -99,6 +99,8 @@ try {
     newState: mix.newState,
     proof: mix.proof,
     statement: mix.statement,
+    note: mix.spent.note,
+    change: mix.change,
     lockKind: "p2sh32",
     kernelUtxos: funded.fri,
     extraKernels: funded.extra,

@@ -65,8 +65,6 @@ describe("envelope C chained tape + last-hop pay", () => {
     const wallet = createLabWallet();
     const chain = compileChainedWithdraw({
       wallet,
-      tapeUtxo: { tx_hash: "aa".repeat(32), tx_pos: 0, value: 400_000 },
-      digest: proof.slice(0, 32),
       proof,
       pool: {
         tx_hash: "11".repeat(32),
@@ -120,8 +118,7 @@ describe("envelope C chained tape + last-hop pay", () => {
     if (typeof payTx === "string") throw new Error(payTx);
     const tapeTip = chain.hops[chain.payIndex - 1]!;
     const spentTape = payTx.inputs.some(
-      // tape tip is output 1; output 0 holds the NEW-commitment NFT that cqz reads
-      (inp) => Buffer.from(inp.outpointTransactionHash).toString("hex") === tapeTip.txid && inp.outpointIndex === 1,
+      (inp) => Buffer.from(inp.outpointTransactionHash).toString("hex") === tapeTip.txid && inp.outpointIndex === 0,
     );
     assert.equal(spentTape, true, "pay hop must spend the tape tip so a missing hop rejects the withdraw");
     assert.equal(payTx.inputs.some((inp) => Buffer.from(inp.outpointTransactionHash).toString("hex") === "11".repeat(32)), true);
@@ -133,16 +130,13 @@ describe("envelope C chained tape + last-hop pay", () => {
     assert.equal(chain.timeout.sequence, TAPE_TIMEOUT_CSV);
     assert.equal(timeoutTx.inputs[0]!.sequenceNumber, TAPE_TIMEOUT_CSV);
     assert.equal(Buffer.from(timeoutTx.inputs[0]!.outpointTransactionHash).toString("hex"), tapeTip.txid);
-    // tape tip moved to output 1 when output 0 took the NEW-commitment NFT
-    assert.equal(timeoutTx.inputs[0]!.outpointIndex, 1);
+    assert.equal(timeoutTx.inputs[0]!.outpointIndex, 0);
   });
 
   it("does not broadcast the pay hop if an earlier tape hop is rejected", async () => {
     const { w, proof, note, change } = mixProof();
     const chain = compileChainedWithdraw({
       wallet: createLabWallet(),
-      tapeUtxo: { tx_hash: "aa".repeat(32), tx_pos: 0, value: 400_000 },
-      digest: proof.slice(0, 32),
       proof,
       pool: {
         tx_hash: "11".repeat(32),

@@ -28,6 +28,7 @@ import { SLOT_KERNEL_COUNT_CONSENSUS } from "../src/chain/air-cqz.ts";
 import { KERNEL_UNLOCK_PAD_HIGH } from "../src/chain/envelope.ts";
 import { FRI_KERNEL_INPUTS, FRI_LEFTOVER_BYTES as PAIR_LEFTOVER } from "../src/chain/fri-kernel.ts";
 import { compileNoteAuthKernel, noteAuthKernelUnlocking, noteAuthPublicOpens } from "../src/chain/note-auth-kernel.ts";
+import { signNoteInput } from "../src/chain/note-sign.ts";
 import { createLabWallet } from "../src/chain/wallet.ts";
 import { buildPoolSuccessorTx, evaluatePoolSuccessorVm } from "../src/chain/vm-verifier.ts";
 import { encodePublicPaa1, emptyState, utxoValueFor } from "../src/pool/state.ts";
@@ -36,10 +37,7 @@ import { IncrementalMerkle, NullifierSet, type Note } from "../src/pool/notes.ts
 
 const rnd32 = () => crypto.getRandomValues(new Uint8Array(32));
 const hex = (u: Uint8Array) => Buffer.from(u).toString("hex");
-const hasPreimage = (u: Uint8Array, n: Note) => {
-  const h = hex(u);
-  return h.includes(hex(n.rho)) || h.includes(hex(n.ownerSecret));
-};
+const hasSecret = (u: Uint8Array, n: Note) => hex(u).includes(hex(n.ownerSecret));
 
 describe("occupancy FRI10 / 124-bit start", () => {
   it("live params are occupancy FRI10 QM31 124-bit", () => {
@@ -72,7 +70,7 @@ describe("occupancy FRI10 / 124-bit start", () => {
   });
 
   it(
-    "honest occupancy successor: verifyFri + consensus VM; unlocking silent",
+    "honest occupancy successor: verifyFri + consensus VM; owner secret stays off chain",
     { timeout: 180_000 },
     () => {
       const note: Note = { amountSats: 10_000n, rho: rnd32(), ownerSecret: rnd32() };
@@ -111,9 +109,9 @@ describe("occupancy FRI10 / 124-bit start", () => {
       const maxUnlock = Math.max(...tx.inputs.map((i) => i.unlockingBytecode.length));
       assert.ok(maxUnlock <= 10_000, String(maxUnlock));
       assert.equal(
-        tx.inputs.some((i) => hasPreimage(i.unlockingBytecode, note)),
+        tx.inputs.some((i) => hasSecret(i.unlockingBytecode, note)),
         false,
-        "rho/owner must not appear in any unlocking",
+        "the owner secret must not appear in any unlocking",
       );
       const vm = evaluatePoolSuccessorVm({
         oldState: d.statement.oldState,
@@ -138,7 +136,7 @@ describe("occupancy FRI10 / 124-bit start", () => {
         0,
         "no KERNEL_UNLOCK_PAD",
       );
-      assert.ok(compileNoteAuthKernel().length <= 10_000, "note-auth redeem ≤ 10k");
+      assert.ok(compileNoteAuthKernel(true).length <= 10_000, "note-auth redeem ≤ 10k");
     },
   );
 
@@ -198,6 +196,7 @@ describe("occupancy FRI10 / 124-bit start", () => {
     });
     const noteIdx = 1 + FRI_KERNEL_INPUTS + 3;
     built.transaction.inputs[noteIdx]!.unlockingBytecode = noteAuthKernelUnlocking({
+      shaBit: true,
       note,
       spentIndex: d.index,
       spentPath: d.path,
@@ -206,6 +205,13 @@ describe("occupancy FRI10 / 124-bit start", () => {
       poolInstanceId: d.statement.oldState.poolInstanceId,
       action: "DEPOSIT",
       opens: { ...honestOpens, nf: rnd32() },
+    });
+    signNoteInput({
+      transaction: built.transaction,
+      inputIndex: noteIdx,
+      valueSatoshis: built.sourceOutputs[noteIdx]!.valueSatoshis,
+      redeem: compileNoteAuthKernel(true),
+      ownerSecret: note.ownerSecret,
     });
     const mixedNfVm = createVirtualMachineBch2026(false).verify({
       sourceOutputs: built.sourceOutputs,

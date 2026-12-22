@@ -9,6 +9,7 @@ import { compileCovenantSuccessor } from "../src/chain/covenant-spend.ts";
 import { createLabWallet } from "../src/chain/wallet.ts";
 import { encodePublicPaa1 } from "../src/pool/state.ts";
 import { evaluatePoolSuccessorVm } from "../src/chain/vm-verifier.ts";
+import { stepPlan, type StepSpec } from "../src/chain/note-auth-step-kernel.ts";
 
 function rnd32(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(32));
@@ -40,6 +41,15 @@ function funded(n: number): { machine: PoolMachine; notes: Array<{ note: Note; i
   return { machine, notes };
 }
 
+function stepsFor(machine: PoolMachine, batch: ReturnType<typeof applyBatchExit>): readonly StepSpec[] {
+  return stepPlan({
+    oldNfRoot: machine.state.nullifierRoot,
+    oldNoteRoot: machine.state.noteRoot,
+    poolInstanceId: machine.state.poolInstanceId,
+    spends: batch.spent.map((s) => ({ note: s.note, index: s.index, path: s.path })),
+  }).spends;
+}
+
 describe("batch exit multi-payout conservation", () => {
   it("each payout equals its note; sum equals pool drop; extra payouts throw", () => {
     const { machine, notes } = funded(4);
@@ -59,7 +69,7 @@ describe("batch exit multi-payout conservation", () => {
     assert.equal(batch.machine.state.sequence, machine.state.sequence + 1n);
     assert.equal(utxoValueFor(machine.state) - utxoValueFor(batch.machine.state), sum);
     for (let i = 0; i < notes.length; i += 1) {
-      assert.equal(batch.payouts[i]!.sats, notes[i]!.note.amountSats);
+      assert.equal(batch.payouts[i]!.sats, batch.spent[i]!.note.amountSats, "payout i pays spent note i");
     }
     assert.throws(
       () =>
@@ -104,6 +114,7 @@ describe("batch exit multi-payout conservation", () => {
           newState: batch.machine.state,
           proof,
           statement: batch.statement,
+          stepSpends: stepsFor(machine, batch),
           extraPayouts: steal,
         }),
       /would steal or leak reserve/,
@@ -129,6 +140,7 @@ describe("batch exit multi-payout conservation", () => {
       newState: batch.machine.state,
       proof,
       statement: batch.statement,
+      stepSpends: stepsFor(machine, batch),
       extraPayouts: batch.payouts,
     });
     assert.equal(honest.accepted, true, honest.error ?? "honest multi-payout");
@@ -139,6 +151,7 @@ describe("batch exit multi-payout conservation", () => {
       newState: batch.machine.state,
       proof,
       statement: batch.statement,
+      stepSpends: stepsFor(machine, batch),
       extraPayouts: inflated,
     });
     assert.equal(stolen.accepted, false, "inflated payout must fail the sum==abs-net lock");
@@ -152,6 +165,7 @@ describe("batch exit multi-payout conservation", () => {
       newState: batch.machine.state,
       proof,
       statement: batch.statement,
+      stepSpends: stepsFor(machine, batch),
       extraPayouts: swappedLock,
     });
     assert.equal(redirected.accepted, false, "swapped payout locks must fail the set digest");
@@ -165,6 +179,7 @@ describe("batch exit multi-payout conservation", () => {
       newState: batch.machine.state,
       proof,
       statement: batch.statement,
+      stepSpends: stepsFor(machine, batch),
       extraPayouts: swappedAmt,
     });
     assert.equal(swapped.accepted, false, "swapped payout amounts must fail the set digest");
@@ -194,6 +209,7 @@ describe("batch exit multi-payout conservation", () => {
       newState: batch.machine.state,
       proof,
       statement: batch.statement,
+      stepSpends: stepsFor(machine, batch),
       extraPayouts: batch.payouts,
     });
     assert.equal(honest.accepted, true, honest.error ?? "solo batch-exit");

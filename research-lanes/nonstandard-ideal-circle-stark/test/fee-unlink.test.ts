@@ -51,6 +51,8 @@ describe("successor fee unlinked from withdraw", () => {
       newState: w.statement.newState,
       proof,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       lockKind: "p2sh32",
     });
     const decoded = decodeTransaction(measured.raw);

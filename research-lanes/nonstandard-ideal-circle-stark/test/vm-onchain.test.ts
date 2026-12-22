@@ -78,7 +78,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
 
   it("mix withdraw successor updates roots and VM-accepts; digest-only fails", () => {
     const mix = runMixSuccessor({ depositCount: 5, withdrawSats: 1_000n });
-    const on = evaluateOnChainVerify(mix.statement, mix.proof);
+    const on = evaluateOnChainVerify(mix.statement, mix.proof, { note: mix.spent.note, change: mix.change });
     assert.ok(mixChangedRootsAndReserve(mix));
     assert.equal(on.stark.ok, true, on.stark.ok ? "" : on.stark.reason);
     assert.equal(on.pool.accepted, true, on.pool.error ?? "pool vm");
@@ -90,6 +90,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
     const d = deposit();
     const w = applyWithdraw(d.machine, d.note, d.index, LAB_PAYOUT_DIGEST, 3_000n);
     const wit = wWithdraw(d.note, d.index, w.path, w.created);
+    const opening = { note: d.note, change: w.created?.note };
     const proof = proveFri(w.statement, wit);
     const raw = encodeFriProof(proof);
     const env = proofFitsEnvelope(raw);
@@ -100,7 +101,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
     assert.ok(env.openings >= 200);
     assert.ok(env.unlockingMax <= 10_000);
 
-    const on = evaluateOnChainVerify(w.statement, raw);
+    const on = evaluateOnChainVerify(w.statement, raw, opening);
     assert.equal(on.stark.ok, true, on.stark.ok ? "" : on.stark.reason);
     assert.equal(on.pool.accepted, true, on.pool.error ?? "pool vm");
     assert.equal(on.accepted, true);
@@ -130,9 +131,11 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       oldState: w.statement.oldState,
       newState: w.statement.newState,
       proof: encodeFriProof(forced),
+      statement: w.statement,
+      ...opening,
     });
     assert.equal(badPool.accepted, false, badPool.error ?? "fake membership must fail pool lock");
-    const bad = evaluateOnChainVerify(fake, encodeFriProof(forced));
+    const bad = evaluateOnChainVerify(fake, encodeFriProof(forced), opening);
     assert.equal(bad.stark.ok, false);
     assert.equal(bad.pool.accepted, false);
     assert.equal(bad.accepted, false);
@@ -145,6 +148,8 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       oldState: w.statement.oldState,
       newState: rewritten,
       proof: raw,
+      statement: w.statement,
+      ...opening,
     });
     assert.equal(rewriteVm.accepted, false, rewriteVm.error ?? "rewritten noteRoot must fail pool lock");
 
@@ -152,6 +157,8 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       oldState: w.statement.oldState,
       newState: w.statement.newState,
       proof: raw,
+      statement: w.statement,
+      ...opening,
       outputValueSats: 0n,
     });
     assert.equal(drainVm.accepted, false, drainVm.error ?? "drain pool value must fail pool lock");
@@ -160,6 +167,8 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       oldState: w.statement.oldState,
       newState: { ...w.statement.newState, sequence: 99n },
       proof: raw,
+      statement: w.statement,
+      ...opening,
     });
     assert.equal(seqVm.accepted, false, seqVm.error ?? "sequence=99 must fail pool lock");
 
@@ -176,6 +185,8 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       oldState: w.statement.oldState,
       newState: nfTampered,
       proof: fakeNfProof,
+      statement: w.statement,
+      ...opening,
     });
     assert.equal(fakeNfVm.accepted, false, fakeNfVm.error ?? "fake nullifier must fail pool lock");
 
@@ -236,6 +247,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(dummyShort.accepted, false, dummyShort.error ?? "short dummy path must fail");
     const other = deposit();
@@ -245,6 +257,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
       otherPacked,
     });
     assert.equal(cross.accepted, false, cross.error ?? "cross-statement packed must fail");
@@ -253,6 +266,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(dummyNoL0.accepted, false, dummyNoL0.error ?? "dummy-no-L0 17-22 must fail");
     const dummyUnbound = evaluateDummyUnbound({
@@ -260,6 +274,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(dummyUnbound.accepted, false, dummyUnbound.error ?? "dummy-unbound 16+ must fail");
     const dummyConsistent = evaluateDummyConsistent({
@@ -267,6 +282,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(dummyConsistent.accepted, false, dummyConsistent.error ?? "dummy-consistent must fail");
     const dummyKernels = evaluateDummyKernels({
@@ -274,6 +290,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(dummyKernels.accepted, false, dummyKernels.error ?? "dummy kernels must fail pool lock");
     const swapped = evaluateSwappedDummyKernels({
@@ -281,6 +298,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(swapped.accepted, false, swapped.error ?? "swapped dummy roots/qTable must fail C=QZ");
     const cooked = evaluateCookedNTable({
@@ -288,13 +306,15 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
-    assert.equal(cooked.accepted, true, "nTable is not the RHS; independent N from T");
+    assert.equal(cooked.accepted, false, "the booleanity kernel checks nTable, so a cooked one must fail");
     const cookedT = evaluateCookedT({
       oldState: w.statement.oldState,
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(cookedT.accepted, false, cookedT.error ?? "cooked T must fail bind");
     const unfolded = evaluateWrongFoldIndex({
@@ -302,6 +322,7 @@ describe("2026 VM runs pool covenant + STARK verify", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      ...opening,
     });
     assert.equal(unfolded.accepted, false, "wrong fold index must fail");
     void evaluateCookedLaterSlot;

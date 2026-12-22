@@ -24,23 +24,7 @@ import {
 import { SLOT_KERNEL_COUNT_CONSENSUS } from "../src/chain/air-cqz.ts";
 import { successorFeeCoinSats } from "../src/chain/envelope.ts";
 import { evaluatePoolSuccessorVm } from "../src/chain/vm-verifier.ts";
-import { compileFriQueryLockP2sh32, FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
-import {
-  compileCqzLockP2sh32,
-  compileSlotsLockP2sh32,
-  SLOT_KERNEL_COUNT,
-  SLOTS_PER_KERNEL,
-} from "../src/chain/air-cqz.ts";
-import {
-  compileFoldLockP2sh32,
-  foldKernelCount,
-  foldQueriesPerKernel,
-  slotInputsCount,
-} from "../src/chain/fold-kernel.ts";
-import { compileNoteAuthLockP2sh32 } from "../src/chain/note-auth-kernel.ts";
-import { compileGrindLockP2sh32 } from "../src/chain/grind-kernel.ts";
-import { compileAlgebraicCLockP2sh32 } from "../src/chain/algebraic-c-kernel.ts";
-import { poolLockP2sh32 } from "../src/chain/covenant-p2s.ts";
+import { poolKernelLocks, poolLockP2sh32 } from "../src/chain/covenant-p2s.ts";
 
 const SLOTS = SLOT_KERNEL_COUNT_CONSENSUS;
 const FUND_TX = process.argv[2]!;
@@ -131,23 +115,7 @@ writeFileSync(`${OUT}/land-successor.hex`, binToHex(depositTx.raw));
 
 const decoded = decodeTransaction(depositTx.raw);
 if (typeof decoded === "string") throw new Error(decoded);
-const foldN = foldKernelCount(SLOTS);
-const foldQ = foldQueriesPerKernel(SLOTS);
-const slotN = slotInputsCount(SLOTS);
-const kernelLocks = [
-  ...Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => compileFriQueryLockP2sh32(i)),
-  compileCqzLockP2sh32(),
-  compileGrindLockP2sh32(),
-  compileAlgebraicCLockP2sh32(),
-  compileNoteAuthLockP2sh32(),
-  ...Array.from({ length: foldN }, (_, f) => compileFoldLockP2sh32(foldQ, f * foldQ)),
-  ...Array.from({ length: slotN }, (_, i) =>
-    compileSlotsLockP2sh32(
-      i * (SLOTS > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1),
-      SLOTS > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1,
-    ),
-  ),
-];
+const kernelLocks = poolKernelLocks({ slotKernels: SLOTS });
 const sourceOutputs = [
   {
     lockingBytecode: poolLockP2sh32({ slotKernels: SLOTS }),

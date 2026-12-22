@@ -35,7 +35,7 @@ describe("mix successor updates the public cell", () => {
     assert.equal(v.ok, true, v.ok ? "" : v.reason);
     const plugin = circleFriPlugin.verify(mix.statement, mix.proof);
     assert.equal(plugin.ok, true, plugin.ok ? "" : plugin.reason);
-    const on = evaluateOnChainVerify(mix.statement, mix.proof);
+    const on = evaluateOnChainVerify(mix.statement, mix.proof, { note: mix.spent.note, change: mix.change });
     assert.equal(on.stark.ok, true, on.stark.ok ? "" : on.stark.reason);
     assert.equal(on.pool.accepted, true, on.pool.error ?? "pool vm");
     assert.equal(on.accepted, true);

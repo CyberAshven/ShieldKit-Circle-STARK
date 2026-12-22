@@ -6,8 +6,7 @@ import { encodeFriProof, proveFri, wWithdraw, type FriWitness } from "../backend
 import { wBatchExit } from "../backends/circle/air.ts";
 import { encodePublicPaa1, emptyState, type AnyAmountState } from "./state.ts";
 import { writeU64BE } from "./bytes.ts";
-import { IncrementalMerkle, NullifierSet, nullifierOf, type Note } from "./notes.ts";
-import { cmpUnsignedLe } from "../chain/note-auth-step-kernel.ts";
+import { IncrementalMerkle, NullifierSet, type Note } from "./notes.ts";
 import { applyBatchExit, applyDeposit, applyWithdraw, type PoolMachine } from "./transition.ts";
 import type { PoolStatement } from "./statement.ts";
 import { LAB_PAYOUT_DIGEST, LAB_PAYOUT_LOCKING } from "../chain/payout.ts";
@@ -44,6 +43,7 @@ export type MixSuccessor = {
   witness: FriWitness;
   proof: Uint8Array;
   spent: { note: Note; index: number };
+  change?: Note;
   publicBefore: PublicPoolView;
   publicAfter: PublicPoolView;
 };
@@ -90,6 +90,7 @@ export function runMixSuccessor(args?: {
     witness,
     proof,
     spent: { note: spent.note, index: spent.index },
+    change: w.created?.note,
     publicBefore: publicPoolView(oldState, leavesBefore),
     publicAfter: publicPoolView(newState, w.machine.notes.leaves.length),
   };
@@ -136,17 +137,11 @@ function eq32(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
- * Option A' (FRI10-BATCH-EXIT.md): the batch equivalent of `runMixSuccessor`.
+ * The batch equivalent of `runMixSuccessor`: deposits `depositCount` notes, then
+ * exits `noteCount` of them in one spend. `applyBatchExit` puts the notes in the
+ * nullifier order the step kernels require; `payouts[i]` pays `spends[i]`.
  *
- * Deposits `depositCount` notes, then exits `noteCount` of them in ONE batch, and
- * returns the intermediate nullifier roots the tape hops walk through. The proof
- * is a plain FRI9 proof over the batch statement - FRI9 already validates N notes
- * via `checkBatchSpends` when the witness carries them, so no FRI_VERSION bump is
- * involved. Its single published `auth` covers only the first note, which is why
- * each hop supplies its own walk.
- *
- * `roots` is R_0..R_noteCount: R_0 is the old root, R_i = SHA256(R_{i-1} || nf_i),
- * and R_noteCount is the new state's root. Callers pad it out to the hop count.
+ * `roots` is R_0..R_noteCount: the old nullifier root, then one per spent note.
  */
 export function runBatchSuccessor(args?: {
   depositCount?: number;
@@ -181,20 +176,9 @@ export function runBatchSuccessor(args?: {
     held.push({ note, index: d.index });
   }
   const oldState = structuredCloneState(machine.state);
-  // Sort by nullifier BEFORE applying. The pool folds nullifiers in insertion
-  // order, and the on-chain step kernels require strictly increasing nullifier
-  // order (that ordering is what makes a duplicate unsatisfiable). Sorting here
-  // makes the two agree, so newState.nullifierRoot == the step plan's last root.
-  const hashForSort = defaultInternalHash();
-  const ordered = held.slice(0, noteCount).sort((x, y) =>
-    cmpUnsignedLe(
-      nullifierOf(x.note, oldState.poolInstanceId, hashForSort),
-      nullifierOf(y.note, oldState.poolInstanceId, hashForSort),
-    ),
-  );
   const b = applyBatchExit(
     machine,
-    ordered.map((h) => ({
+    held.slice(0, noteCount).map((h) => ({
       note: h.note,
       index: h.index,
       withdrawSats: h.note.amountSats,

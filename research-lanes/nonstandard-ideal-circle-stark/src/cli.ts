@@ -25,6 +25,7 @@ import {
 } from "./chain/envelope.ts";
 import { chainedShape, compileChainedWithdraw } from "./chain/chained.ts";
 import { SLOT_KERNEL_COUNT_CONSENSUS } from "./chain/air-cqz.ts";
+import { successorFeeCoinSats } from "./chain/envelope.ts";
 import {
   BATCH_EXIT_WINDOW_MAX_SECONDS_DEFAULT,
   BATCH_EXIT_WINDOW_MIN_SECONDS_DEFAULT,
@@ -507,7 +508,7 @@ async function main(): Promise<void> {
             statement: batch.statement,
             proof,
             spends: batch.spent.map((s) => ({ note: s.note, index: s.index, path: s.path })),
-            payouts: items.map((it) => ({ lockingBytecode: it.payoutLocking, sats: it.withdrawSats })),
+            payouts: batch.payouts,
           });
           if (env !== "chained") assertBatchExitFitsStandard(shape);
           console.log(JSON.stringify({ ...sketch, addresses: latest.claims.map((c) => c.address ?? null) }));
@@ -574,9 +575,7 @@ async function main(): Promise<void> {
         ? chainedShape(
             compileChainedWithdraw({
               wallet: createLabWallet(),
-              tapeUtxo: { tx_hash: "aa".repeat(32), tx_pos: 0, value: 400_000 },
               hops: hopsArg(),
-              digest: proof.slice(0, 32),
               proof,
               pool: dummyPool,
               newState: w.statement.newState,
@@ -749,7 +748,7 @@ async function main(): Promise<void> {
     const proof = encodeFriProof(proveFri(d.statement, depW));
     const { LAB_PAYOUT_DIGEST } = await import("./chain/payout.ts");
     const w = applyWithdraw(d.machine, note, d.index, LAB_PAYOUT_DIGEST, 3_000n);
-    const sizes = measureGenesisAndSuccessor(d.machine.state, w.machine.state, proof);
+    const sizes = measureGenesisAndSuccessor(w.statement, proof, note, w.created?.note);
     const { compileCovenantSuccessor } = await import("./chain/covenant-spend.ts");
     const { encodePublicPaa1, utxoValueFor } = await import("./pool/state.ts");
     const pool = {
@@ -788,9 +787,7 @@ async function main(): Promise<void> {
     });
     const chained = compileChainedWithdraw({
       wallet: createLabWallet(),
-      tapeUtxo: { tx_hash: "aa".repeat(32), tx_pos: 0, value: 400_000 },
       hops: hopsArg(),
-      digest: proof.slice(0, 32),
       proof,
       pool,
       newState: w.machine.state,
@@ -894,12 +891,10 @@ async function main(): Promise<void> {
     const client = await connectChipnet();
     try {
       const funder = { tx_hash: genesis.broadcast, tx_pos: 1, value: genesis.changeValue };
-      const funded = compileFundVerifierKernels(w, funder);
+      const funded = compileFundVerifierKernels(w, funder, 1_000, SLOT_KERNEL_COUNT_CONSENSUS, successorFeeCoinSats("standard"), [], true);
       const kernelTxid = await broadcast(client, binToHex(funded.raw));
-      const feeUtxo = { tx_hash: funded.txid, tx_pos: funded.changePos, value: funded.changeValue };
       const successor = compileCovenantSuccessor({
         wallet: w,
-        feeUtxo,
         pool: {
           tx_hash: genesis.broadcast,
           tx_pos: 0,
@@ -910,6 +905,8 @@ async function main(): Promise<void> {
         newState: mix.newState,
         proof: mix.proof,
         statement: mix.statement,
+        note: mix.spent.note,
+        change: mix.change,
         lockKind: "p2sh32",
         kernelUtxos: funded.fri,
         extraKernels: funded.extra,

@@ -17,9 +17,7 @@
  *             `withdrawalCount delta == outputCount - 2`, so a batch of N needs N
  *             payout outputs AND a change output.
  *
- * The audited note-auth kernel is absent from a batched B - its single
- * SHA256(oldRoot || nf) == newRoot step is exactly what N insertions cannot
- * satisfy - and `requireFriInputsAsm` drops it when step locks are present.
+ * A batch carries one step kernel per note in place of the single-note kernel.
  *
  * `dryRun` compiles and validates everything without broadcasting. Use it first:
  * a failed run halfway through leaves genesis on chain and the funds spent.
@@ -40,20 +38,10 @@ import {
 } from "./covenant-spend.ts";
 import { compileTapeFunder } from "./chained.ts";
 import { stepPlan, compileNoteAuthStepLockP2sh32 } from "./note-auth-step-kernel.ts";
-import {
-  compileCqzLockP2sh32,
-  compileSlotsLockP2sh32,
-  SLOT_KERNEL_COUNT,
-  SLOT_KERNEL_COUNT_CONSENSUS,
-  SLOTS_PER_KERNEL,
-} from "./air-cqz.ts";
+import { SLOT_KERNEL_COUNT, SLOT_KERNEL_COUNT_CONSENSUS } from "./air-cqz.ts";
 import { successorFeeCoinSats } from "./envelope.ts";
 import { createVirtualMachineBch2026, decodeTransaction } from "@bitauth/libauth";
-import { poolLockP2sh32 } from "./covenant-p2s.ts";
-import { compileFriQueryLockP2sh32, FRI_KERNEL_INPUTS } from "./fri-kernel.ts";
-import { compileFoldLockP2sh32, foldKernelCount, foldQueriesPerKernel } from "./fold-kernel.ts";
-import { compileGrindLockP2sh32 } from "./grind-kernel.ts";
-import { compileAlgebraicCLockP2sh32 } from "./algebraic-c-kernel.ts";
+import { poolKernelLocks, poolLockP2sh32 } from "./covenant-p2s.ts";
 import { p2pkhLockingOf } from "./wallet.ts";
 
 const FEE_NEED = 200_000;
@@ -79,12 +67,11 @@ export async function landBatch(args: {
 
   const plan = stepPlan({
     oldNfRoot: b.oldState.nullifierRoot,
+    oldNoteRoot: b.oldState.noteRoot,
     poolInstanceId: b.oldState.poolInstanceId,
     spends: b.spends,
   });
-  const stepLocks = plan.spends.map((s) =>
-    compileNoteAuthStepLockP2sh32(s.rIn, s.rOut, s.prevNf),
-  );
+  const stepLocks = plan.spends.map(compileNoteAuthStepLockP2sh32);
   const finalNfRoot = plan.roots[noteCount]!;
   // If these disagree the successor cannot satisfy the covenant's pin, and the
   // failure would only show up after genesis is already on chain.
@@ -133,7 +120,6 @@ export async function landBatch(args: {
       envelope: args.envelope,
       slotKernels: slots,
       stepLocks,
-      finalNfRoot,
     });
     out.genesisBytes = genesis.raw.length;
     if (!args.dryRun) {
@@ -150,8 +136,8 @@ export async function landBatch(args: {
       1_000,
       slots,
       successorFeeCoinSats(args.envelope),
-      false,
       stepLocks,
+      !consensus,
     );
     out.kernelBytes = funded.raw.length;
     if (!args.dryRun) {
@@ -177,7 +163,6 @@ export async function landBatch(args: {
       envelope: args.envelope,
       slotKernels: slots,
       stepSpends: plan.spends,
-      finalNfRoot,
       kernelUtxos: funded.fri,
       extraKernels: funded.extra,
       // N payouts + a change output, or BIND_PAA1's outputCount-2 rule fails.
@@ -193,10 +178,9 @@ export async function landBatch(args: {
     const tx = decodeTransaction(successor.raw);
     if (typeof tx === "string") throw new Error(`decode successor: ${tx}`);
     const kSats = 1000n;
-    const nFold = foldQueriesPerKernel(slots);
     const sourceOutputs = [
       {
-        lockingBytecode: poolLockP2sh32({ slotKernels: slots, finalNfRoot, stepLocks }),
+        lockingBytecode: poolLockP2sh32({ slotKernels: slots, stepLocks, booleanity: consensus }),
         valueSatoshis: BigInt(utxoValueFor(b.oldState)),
         token: {
           amount: 0n,
@@ -204,23 +188,10 @@ export async function landBatch(args: {
           nft: { capability: "mutable" as const, commitment: encodePublicPaa1(b.oldState) },
         },
       },
-      { lockingBytecode: compileFriQueryLockP2sh32(0), valueSatoshis: kSats + successorFeeCoinSats(args.envelope) },
-      ...Array.from({ length: FRI_KERNEL_INPUTS - 1 }, (_, i) => ({
-        lockingBytecode: compileFriQueryLockP2sh32(i + 1),
-        valueSatoshis: kSats,
+      ...poolKernelLocks({ slotKernels: slots, stepLocks, booleanity: consensus }).map((lockingBytecode, i) => ({
+        lockingBytecode,
+        valueSatoshis: i === 0 ? kSats + successorFeeCoinSats(args.envelope) : kSats,
       })),
-      { lockingBytecode: compileCqzLockP2sh32(), valueSatoshis: kSats },
-      { lockingBytecode: compileGrindLockP2sh32(), valueSatoshis: kSats },
-      { lockingBytecode: compileAlgebraicCLockP2sh32(), valueSatoshis: kSats },
-      ...Array.from({ length: foldKernelCount(slots) }, (_, f) => ({
-        lockingBytecode: compileFoldLockP2sh32(nFold, f * nFold),
-        valueSatoshis: kSats,
-      })),
-      ...Array.from({ length: slots }, (_, i) => {
-        const n = slots > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1;
-        return { lockingBytecode: compileSlotsLockP2sh32(i * n, n), valueSatoshis: kSats };
-      }),
-      ...stepLocks.map((lock) => ({ lockingBytecode: lock, valueSatoshis: kSats })),
       { lockingBytecode: p2pkhLockingOf(wallet), valueSatoshis: BigInt(forFee.value) },
     ];
     if (tx.inputs.length !== sourceOutputs.length) {
