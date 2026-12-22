@@ -90,6 +90,8 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
   silent/z, silent/gamma, silent/delta, silent/lambda, silent/grind, silent/query).
   alpha after traceRoot; commit 2; z after traceRoot+quotientRoot; gamma and delta after
   z and the encoded samples (456 claim values in canonical order, then 4 qt_i(z)).
+  The verifier binds the 43 claimed fixed-table column values at z to the protocol
+  tables derived from pub before evaluating C(z).
 - alpha. Quotient Q = sum alpha^k C_k / Zt, Zt = zeta^{T/2} + zeta^{-T/2}.
   A real column has symmetric Laurent support [-T/2, T/2]; each C_k is degree <= 3 in
   columns times one selector, so C_k has support [-2T, 2T] and Q has support
