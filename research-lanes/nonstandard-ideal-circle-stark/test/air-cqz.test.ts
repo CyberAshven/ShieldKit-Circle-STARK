@@ -56,6 +56,7 @@ import {
 } from "../src/chain/air-cqz.ts";
 import { encodeStatement } from "../src/pool/statement.ts";
 import { sha256 } from "../src/pool/bytes.ts";
+import { booleanityMixLde, shaBitLdeLeaves } from "../src/chain/sha-bit-air.ts";
 import { pushData } from "../src/chain/covenant-p2s.ts";
 
 function pushNum(n: bigint): Uint8Array {
@@ -256,12 +257,28 @@ describe("M31 / Newton / circle on 2026 VM", () => {
     assert.equal(mul(slotNqz.q, slotNqz.z), slotNqz.n, "JS slot0 Q*Z=N");
     const qPacked = packed.slice(AIR_OFF_QTABLE, AIR_OFF_QTABLE + 4);
     const nPacked = packed.slice(AIR_OFF_NTABLE, AIR_OFF_NTABLE + 4);
+    const hashWit = {
+      amountSats: note.amountSats,
+      rho: note.rho,
+      owner: note.ownerSecret,
+      poolInstanceId: d.statement.oldState.poolInstanceId,
+      action: d.statement.action,
+    };
+    const mix = booleanityMixLde(
+      shaBitLdeLeaves(hashWit, smallDomain, bigDomain).columnsLde,
+      smallDomain,
+      bigDomain,
+      defaultInternalHash(),
+      proof.hashBitRoot ?? new Uint8Array(32),
+    );
+    const mixQ = mix.qLde[packedI0]!;
+    const mixC = mix.cLde[packedI0]!;
     const r = openingMaskAt(proof.viewingCommit!, packedI0, undefined, slotNqz.z);
-    const maskedQ = add(slotNqz.q, r);
-    const maskedN = add(slotNqz.n, mul(r, slotNqz.z));
-    assert.deepEqual(qPacked, encodeLe(maskedQ), "packed Q is opening-masked");
-    assert.deepEqual(nPacked, encodeLe(maskedN), "packed N is opening-masked");
-    assert.notDeepEqual(qPacked, encodeLe(slotNqz.q));
+    const maskedQ = add(add(slotNqz.q, mixQ), r);
+    const maskedN = add(slotNqz.n, mixC);
+    assert.deepEqual(qPacked, encodeLe(maskedQ), "packed Q is opening-masked + booleanity mixed");
+    assert.deepEqual(nPacked, encodeLe(maskedN), "packed N is opening-masked + booleanity C");
+    assert.notDeepEqual(qPacked, encodeLe(add(slotNqz.q, mixQ)));
   });
 
   it("fused slot-0 C=Q·Z accepts honest packed blob and rejects tampered Q", () => {
@@ -289,7 +306,7 @@ describe("M31 / Newton / circle on 2026 VM", () => {
     if (slot.z !== 0n) {
       cooked.set(encodeLe(add(slot.n, 1n)), AIR_OFF_NTABLE);
       const cookN = evalPadded(compileSlot0CqzLock(), pushData(cooked));
-      assert.equal(cookN.accepted, true, "nTable is not the RHS; independent N from T");
+      assert.equal(cookN.accepted, false, "cooked nTable must fail (q−R)·Z == N; booleanity kernels bind N");
       const cookQ = new Uint8Array(packed);
       cookQ[AIR_OFF_QTABLE] ^= 1;
       const evQ = evalPadded(compileSlot0CqzLock(), pushData(cookQ));
@@ -445,7 +462,7 @@ describe("M31 / Newton / circle on 2026 VM", () => {
     assert.notDeepEqual(k0, kLast);
   });
 
-  it("slot-0 recomputes FS index; cooked spender idx is ignored", () => {
+  it("slot-0 rejects a cooked spender FS index; Bind-T binds the table to the FS seed", () => {
     const note: Note = {
       amountSats: 8_000n,
       rho: crypto.getRandomValues(new Uint8Array(32)),
@@ -459,7 +476,7 @@ describe("M31 / Newton / circle on 2026 VM", () => {
     const packed = encodeAirPacked(d.statement, encodeFriProof(proof));
     packed[AIR_OFF_IDX] = (403 >> 8) & 0xff;
     packed[AIR_OFF_IDX + 1] = 403 & 0xff;
-    const ok = evalPadded(compileSlot0CqzLock(), pushData(packed));
-    assert.equal(ok.accepted, true, ok.error ?? "cooked idx must not change recomputed FS slot-0");
+    const bad = evalPadded(compileSlot0CqzLock(), pushData(packed));
+    assert.equal(bad.accepted, false, "cooked idx must fail slot-0 Q·Z against the packed tables");
   });
 });

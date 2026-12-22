@@ -82,6 +82,6 @@ describe("any-amount machine", () => {
 describe("plugins", () => {
   it("circle-fri is hash-based and gated by the soundness worksheet", () => {
     assert.equal(circleFriPlugin.sound, true);
-    assert.equal(circleFriPlugin.family, "circle-fri-m31");
+    assert.equal(circleFriPlugin.family, "circle-fri-m31-qm31");
   });
 });

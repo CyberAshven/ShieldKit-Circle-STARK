@@ -83,14 +83,20 @@ export function decodeShaBitFelts(leaf: Uint8Array): M31El[] {
   return parseFeltBytes(leaf.subarray(SHA_BIT_PREFIX));
 }
 
-export function shaBitLdeLeaves(w: NoteAuthWitness, small: CirclePoint[], big: CirclePoint[]): {
+export function shaBitLdeLeaves(
+  w: NoteAuthWitness,
+  small: CirclePoint[],
+  big: CirclePoint[],
+  prefixOverride?: Uint8Array,
+): {
   columnsLde: M31El[][];
   leaves: Uint8Array[];
   prefix: Uint8Array;
 } {
   const cols = amountCommitColumns(w);
   const columnsLde = cols.map((c) => columnLde(c, small, big));
-  const prefix = shaPublicPrefix(noteAuthPublicsFromWitness(w));
+  const prefix = prefixOverride ?? shaPublicPrefix(noteAuthPublicsFromWitness(w));
+  if (prefix.length !== SHA_BIT_PREFIX) throw new Error("sha-bit prefix");
   const leaves = Array.from({ length: big.length }, (_, i) =>
     encodeShaBitLeaf(prefix, columnsLde.map((c) => c[i]!)),
   );
