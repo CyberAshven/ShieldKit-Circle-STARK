@@ -18,8 +18,6 @@ import {
   CIRCLE_ADD,
   G1024,
   SCALAR_MUL_FAST,
-  VANISH_XS,
-  vanishingUnrolledAsm,
 } from "./air-cqz.ts";
 import { M31_ADD, M31_INV, M31_MUL, M31_P, M31_SUB, M31_TWO_INV } from "./m31-asm.ts";
 import {
@@ -27,18 +25,20 @@ import {
   CM31_MUL_ASM,
   QM31_ADD_ASM,
   QM31_EVEN_ODD_ASM,
+  QM31_EVEN_ODD_RAW_ASM,
   QM31_MUL_ASM,
   QM31_MUL_M31_ASM,
   QM31_TO_BLOB_ASM,
 } from "./qm31-asm.ts";
 import { slotRCqzBodyBlobAsm } from "./r-kernel.ts";
+import { peepholeAsm } from "./asm-opt.ts";
 
 function hexPush(data: Uint8Array): string {
   return `<0x${Buffer.from(data).toString("hex")}>`;
 }
 
 function defineFn(asm: string, index: number, name: string): string {
-  const body = cashAssemblyToBin(asm);
+  const body = cashAssemblyToBin(peepholeAsm(asm));
   if (typeof body === "string") throw new Error(`${name}: ${body}`);
   return `${hexPush(body)}\n<${index}>\nOP_DEFINE`;
 }
@@ -331,7 +331,12 @@ ${lambdaBlobFromDigestRootsAsm()}
 }
 
 export function foldDefinesAsm(queryIndex = 0): string {
-  const foldQm31 = FOLD_PAIR_QM31_ASM.split(CM31_MUL_ASM).join("<6> OP_INVOKE");
+  const qm31MulDef = QM31_MUL_ASM.split(CM31_MUL_ASM).join("<6> OP_INVOKE");
+  const foldQm31 = FOLD_PAIR_QM31_ASM
+    .split(QM31_MUL_ASM)
+    .join("<11> OP_INVOKE")
+    .split(CM31_MUL_ASM)
+    .join("<6> OP_INVOKE");
   return [
     defineFn(CIRCLE_ADD, 0, "cadd"),
     defineFn(SCALAR_MUL_FAST.split(CIRCLE_ADD).join("<0> OP_INVOKE"), 1, "smul"),
@@ -340,9 +345,9 @@ export function foldDefinesAsm(queryIndex = 0): string {
     defineFn(foldQm31, 4, "foldq"),
     defineFn(BE8_MOD_P, 5, "be8"),
     defineFn(CM31_MUL_ASM, 6, "cmmul"),
-    defineFn(vanishingUnrolledAsm(VANISH_XS), 7, "vanish"),
     defineFn(slotRCqzBodyBlobAsm(1, 7, queryIndex), 8, "rslot"),
     defineFn(lambdaFromBlobAsm(), 9, "lamat"),
+    defineFn(qm31MulDef, 11, "qm31mul"),
   ].join("\n");
 }
 
@@ -526,6 +531,29 @@ ${check}
 }
 
 /**
+ * Require the 8 QM31 values in packed final128 to be identical. Stack: packed → packed.
+ * Without this check the final layer is an arbitrary 8-value word (no low-degree test).
+ */
+function finalConstancyAsm(): string {
+  const parts: string[] = [
+    "OP_DUP",
+    `<${AIR_OFF_FINAL}> OP_SPLIT OP_NIP`,
+    `<128> OP_SPLIT OP_DROP`,
+    "<16> OP_SPLIT",
+    "OP_TOALTSTACK",
+  ];
+  for (let i = 1; i < FRI_FINAL; i += 1) {
+    parts.push("OP_FROMALTSTACK");
+    if (i + 1 < FRI_FINAL) {
+      parts.push("<16> OP_SPLIT", "OP_TOALTSTACK");
+    }
+    parts.push("OP_OVER", "OP_EQUALVERIFY");
+  }
+  parts.push("OP_DROP");
+  return parts.join("\n");
+}
+
+/**
  * Stack in: invs pairs packed. Packed is consumed once (no 1848-byte copy).
  * Loop stack: commit q24 invs pairs λblob final128 p0..p6 i0..i6 idx q.
  * Pair/inv groups are split once per query so layer PICKs copy 8/32/4 bytes.
@@ -535,8 +563,9 @@ export function foldQueriesAsm(nFold: number, queryIndex = 0): string {
   const pairBytes = PAIR_GROUP_BYTES;
   const invBytes = INV_GROUP_BYTES;
   const layers = Array.from({ length: COMMITTED_LAYERS }, (_, r) => layerFoldAsm(r)).join("\n");
+  const constancy = queryIndex === 0 ? `${finalConstancyAsm()}\n` : "";
   return `
-${lambdaBlobFromPackedAsm(nFold, queryIndex)}
+${constancy}${lambdaBlobFromPackedAsm(nFold, queryIndex)}
 OP_SWAP
 OP_ROT
 OP_TOALTSTACK
@@ -663,46 +692,12 @@ export function compileM31InvLock(expected: bigint): Uint8Array {
 }
 
 /**
- * Later-layer occupancy. Unlocking: px py a0-3 b0-3 inv λ0-3 (λ3 on top).
- * Result: even + λ · oddOver in QM31. Stack out r0 r1 r2 r3.
+ * QM31 layer fold. The 4-byte witness slot after the QM31 values is the shift
+ * parity flag: 1 for layers 1..5 (odd shift), 0 for layer 6 (even shift).
+ * Stack: px py a0..a3 b0..b3 flag λ0..λ3.
  */
 export const FOLD_PAIR_QM31_ASM = `
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_9 OP_ROLL
-OP_TOALTSTACK
-OP_8 OP_ROLL
-OP_TOALTSTACK
-${QM31_EVEN_ODD_ASM}
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_DUP
-OP_0
-OP_NUMEQUAL
-OP_IF
-  OP_OVER
-OP_ELSE
-  OP_DUP
-OP_ENDIF
-OP_FROMALTSTACK
-OP_2DUP
-${M31_MUL}
-<1>
-OP_NUMEQUALVERIFY
-OP_TOALTSTACK
-OP_DROP
-OP_2DROP
-OP_FROMALTSTACK
-${QM31_MUL_M31_ASM}
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-${QM31_MUL_ASM}
-${QM31_ADD_ASM}
+OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK <9> OP_ROLL OP_TOALTSTACK <8> OP_ROLL OP_TOALTSTACK ${QM31_EVEN_ODD_RAW_ASM} OP_FROMALTSTACK OP_FROMALTSTACK <2147483647> <2> OP_PICK OP_SUB <6> OP_PICK <6> OP_PICK <3> OP_PICK <3> OP_PICK ${CM31_MUL_ASM} <6> OP_PICK <6> OP_PICK <5> OP_PICK <5> OP_PICK ${CM31_MUL_ASM} OP_FROMALTSTACK OP_IF <5> OP_PICK OP_DUP OP_MUL <2147483647> OP_MOD <7> OP_PICK OP_DUP OP_MUL <2147483647> OP_MOD OP_SUB <2147483647> OP_ADD <2147483647> OP_MOD <6> OP_PICK <8> OP_PICK OP_MUL <2147483647> OP_MOD <2> OP_MUL <2147483647> OP_MOD OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK <20> OP_PICK <20> OP_PICK <20> OP_PICK <20> OP_PICK ${QM31_MUL_ASM} <9> OP_PICK <9> OP_PICK <7> OP_PICK <7> OP_PICK ${CM31_MUL_ASM} <9> OP_PICK <9> OP_PICK <9> OP_PICK <9> OP_PICK ${CM31_MUL_ASM} <7> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD <7> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD <7> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD <7> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK OP_ELSE OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK <7> OP_PICK <7> OP_PICK <7> OP_PICK <7> OP_PICK ${QM31_MUL_ASM} <18> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD <18> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD <18> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD <18> OP_PICK <4> OP_PICK OP_ADD <1073741824> OP_MUL <2147483647> OP_MOD OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_DROP OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK OP_ENDIF
 `;
 
 /**
@@ -710,63 +705,7 @@ ${QM31_ADD_ASM}
  * Result: QM31 = lift(even) + λ · oddOver. Stack out r0 r1 r2 r3.
  */
 export const FOLD_PAIR_SECURE_ASM = `
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_4 OP_PICK
-OP_0 OP_NUMEQUAL
-OP_IF
-  OP_3 OP_PICK
-OP_ELSE
-  OP_4 OP_PICK
-OP_ENDIF
-OP_OVER
-${M31_MUL}
-<1>
-OP_NUMEQUALVERIFY
-OP_2 OP_PICK
-OP_2 OP_PICK
-${M31_ADD}
-<${M31_TWO_INV}>
-${M31_MUL}
-OP_TOALTSTACK
-OP_2 OP_PICK
-OP_2 OP_PICK
-${M31_SUB}
-<${M31_TWO_INV}>
-${M31_MUL}
-OP_OVER
-${M31_MUL}
-OP_TOALTSTACK
-OP_DROP
-OP_2DROP
-OP_2DROP
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_SWAP
-OP_FROMALTSTACK
-OP_OVER
-${M31_MUL}
-OP_ROT
-${M31_ADD}
-OP_SWAP
-OP_FROMALTSTACK
-OP_OVER
-${M31_MUL}
-OP_ROT
-OP_ROT
-OP_SWAP
-OP_ROT
-OP_ROT
-OP_FROMALTSTACK
-OP_OVER
-${M31_MUL}
-OP_SWAP
-OP_FROMALTSTACK
-OP_OVER
-${M31_MUL}
-OP_NIP
+OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_DROP <1> OP_PICK <1> OP_PICK OP_ADD <2147483647> OP_MOD <1073741824> OP_MUL <2147483647> OP_MOD <2> OP_PICK <2> OP_PICK OP_SUB <2147483647> OP_ADD <2147483647> OP_MOD <1073741824> OP_MUL <2147483647> OP_MOD OP_TOALTSTACK OP_TOALTSTACK OP_2DROP OP_FROMALTSTACK OP_FROMALTSTACK <0> OP_PICK <4> OP_PICK OP_MUL <2147483647> OP_MOD <1> OP_PICK <4> OP_PICK OP_MUL <2147483647> OP_MOD <0> OP_SWAP OP_SUB <2147483647> OP_ADD <2147483647> OP_MOD <5> OP_PICK OP_DUP OP_MUL <2147483647> OP_MOD <2> OP_MUL <2147483647> OP_MOD <1> OP_SUB <2147483647> OP_ADD <2147483647> OP_MOD <6> OP_PICK <6> OP_PICK OP_MUL <2147483647> OP_MOD <2> OP_MUL <2147483647> OP_MOD <1> OP_PICK <1> OP_PICK <5> OP_PICK <5> OP_PICK ${CM31_MUL_ASM} OP_FROMALTSTACK <8> OP_PICK OP_MUL <2147483647> OP_MOD <2> OP_PICK OP_ADD <2147483647> OP_MOD OP_FROMALTSTACK <9> OP_PICK OP_MUL <2147483647> OP_MOD <2> OP_PICK OP_ADD <2147483647> OP_MOD OP_FROMALTSTACK <10> OP_PICK OP_MUL <2147483647> OP_MOD OP_FROMALTSTACK <11> OP_PICK OP_MUL <2147483647> OP_MOD OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_TOALTSTACK OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_2DROP OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK OP_FROMALTSTACK
 `;
 
 export function compileFoldPairSecureLock(expected: readonly [bigint, bigint, bigint, bigint]): Uint8Array {

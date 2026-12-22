@@ -56,7 +56,7 @@ describe("QM31 occupancy + vk", () => {
     assert.equal(GRIND_BITS, 20);
     assert.equal(TRACE_LEN, 64);
     assert.equal(BLOWUP, 16);
-    assert.equal(FRI_VERSION, 11);
+    assert.equal(FRI_VERSION, 12);
     const w = soundnessWorksheet();
     assert.equal(w.field, "QM31");
     assert.equal(w.fieldBits, 124);
@@ -69,7 +69,7 @@ describe("QM31 occupancy + vk", () => {
   it("qTable and layer-0 are 4-byte M31; λ-folded layers and final are QM31", () => {
     const { statement, proof } = depositProof();
     const fri = verifyFri(statement, proof);
-    assert.equal(fri.ok, true, fri.reason ?? "verifyFri");
+    assert.equal(fri.ok, true, fri.ok ? "" : fri.reason);
     const q0 = proof.queries[0]!;
     assert.equal(typeof q0.layers[0]!.value, "bigint");
     assert.equal(encodeLe(q0.layers[0]!.value as bigint).length, 4);

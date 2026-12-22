@@ -31,13 +31,13 @@ function machine() {
 
 describe("ZKP plugin hook on the pool statement", () => {
   it("registry default is Circle FRI; hash-lab is a second registered family", () => {
-    assert.equal(DEFAULT_ZKP_FAMILY, "circle-fri-m31");
-    assert.equal(defaultZkpPlugin().family, "circle-fri-m31");
+    assert.equal(DEFAULT_ZKP_FAMILY, "circle-fri-m31-qm31");
+    assert.equal(defaultZkpPlugin().family, "circle-fri-m31-qm31");
     assert.ok(zkpPlugins.length >= 2);
     const families = zkpPlugins.map((p) => p.family);
-    assert.ok(families.includes("circle-fri-m31"));
+    assert.ok(families.includes("circle-fri-m31-qm31"));
     assert.ok(families.includes("hash-lab-v0"));
-    assert.equal(zkpPluginByFamily("circle-fri-m31").family, "circle-fri-m31");
+    assert.equal(zkpPluginByFamily("circle-fri-m31-qm31").family, "circle-fri-m31-qm31");
     assert.equal(zkpPluginByFamily("hash-lab-v0").family, "hash-lab-v0");
     assert.throws(() => zkpPluginByFamily("groth16"), /reserved slot/);
     assert.throws(() => zkpPluginByFamily("whir"), /reserved slot/);
@@ -51,7 +51,7 @@ describe("ZKP plugin hook on the pool statement", () => {
       zkp: Array<{ family: string }>;
       zkpReserved: Array<{ family: string; status: string; role: string; pcs: string }>;
     };
-    assert.equal(d.defaultZkp, "circle-fri-m31");
+    assert.equal(d.defaultZkp, "circle-fri-m31-qm31");
     assert.ok(d.zkp.length >= 2);
     assert.ok(!d.zkp.some((z) => z.family === "groth16"));
     const byName = Object.fromEntries(d.zkpReserved.map((z) => [z.family, z]));

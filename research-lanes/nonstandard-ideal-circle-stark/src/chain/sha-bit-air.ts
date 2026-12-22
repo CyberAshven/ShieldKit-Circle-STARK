@@ -112,27 +112,122 @@ export function booleanityMixLde(
   return { qLde, cLde };
 }
 
+type Poly = M31El[];
+
+function trimPoly(p: Poly): Poly {
+  let i = p.length - 1;
+  while (i > 0 && p[i] === 0n) i -= 1;
+  return p.slice(0, i + 1);
+}
+
+function polyAdd(a: Poly, b: Poly): Poly {
+  const n = Math.max(a.length, b.length);
+  const out: Poly = [];
+  for (let i = 0; i < n; i += 1) out.push(add(a[i] ?? 0n, b[i] ?? 0n));
+  return trimPoly(out);
+}
+
+function polySub(a: Poly, b: Poly): Poly {
+  const n = Math.max(a.length, b.length);
+  const out: Poly = [];
+  for (let i = 0; i < n; i += 1) out.push(sub(a[i] ?? 0n, b[i] ?? 0n));
+  return trimPoly(out);
+}
+
+function polyMul(a: Poly, b: Poly): Poly {
+  const out: Poly = Array.from({ length: a.length + b.length - 1 }, () => 0n);
+  for (let i = 0; i < a.length; i += 1) {
+    for (let j = 0; j < b.length; j += 1) {
+      out[i + j] = add(out[i + j]!, mul(a[i]!, b[j]!));
+    }
+  }
+  return trimPoly(out);
+}
+
+function polyScale(a: Poly, c: M31El): Poly {
+  return a.map((v) => mul(v, c));
+}
+
+function polyDivMod(a: Poly, b: Poly): { q: Poly; r: Poly } {
+  let r = trimPoly(a.slice());
+  const q: Poly = Array.from({ length: Math.max(0, r.length - b.length + 1) }, () => 0n);
+  const invLead = inv(b[b.length - 1]!);
+  while (r.length >= b.length && !(r.length === 1 && r[0] === 0n)) {
+    const shift = r.length - b.length;
+    const c = mul(r[r.length - 1]!, invLead);
+    q[shift] = add(q[shift]!, c);
+    for (let j = 0; j < b.length; j += 1) {
+      r[shift + j] = sub(r[shift + j]!, mul(c, b[j]!));
+    }
+    r = trimPoly(r);
+  }
+  return { q: trimPoly(q), r: trimPoly(r) };
+}
+
+function polyEval(p: Poly, x: M31El): M31El {
+  let acc = 0n;
+  for (let i = p.length - 1; i >= 0; i -= 1) acc = add(mul(acc, x), p[i]!);
+  return acc;
+}
+
+/** Convert Newton form (xs, coeffs) to power basis over M31. */
+function newtonToPower(xs: M31El[], coeffs: M31El[]): Poly {
+  let basis: Poly = [1n];
+  let out: Poly = [0n];
+  for (let i = 0; i < coeffs.length; i += 1) {
+    out = polyAdd(out, polyScale(basis, coeffs[i]!));
+    if (i < xs.length) basis = polyMul(basis, [sub(0n, xs[i]!), 1n]);
+  }
+  return trimPoly(out);
+}
+
+/**
+ * Booleanity Q = C / Z on the occupancy FRI domain, where
+ * C = sum_c alpha^c T_c(T_c - 1) is a circle polynomial (T_c = E_c(x)+y O_c(x)).
+ *
+ * C vanishes on the trace domain, so C_e and C_o are exact multiples of
+ * Z(x) = prod_{i < n/2} (x - x_i). Pointwise division by zLde set the
+ * removable values at Z = 0 to zero, producing a full-support function on the
+ * FRI domain and no low-degree codeword at all. Compute the polynomial
+ * quotient instead: Q = (C_e/Z)(x) + y (C_o/Z)(x), evaluated at every point.
+ */
 export function booleanityBatchQLde(
   columnsLde: M31El[][],
   small: CirclePoint[],
   big: CirclePoint[],
   alpha: M31El,
 ): M31El[] {
-  const zLde = vanishingOnTrace(big, small);
-  const q = Array.from({ length: big.length }, () => 0n);
+  const xs = small.slice(0, small.length / 2).map((p) => p.x);
+  let zPoly: Poly = [1n];
+  for (const x of xs) zPoly = polyMul(zPoly, [sub(0n, x), 1n]);
+
+  let ce: Poly = [0n];
+  let co: Poly = [0n];
   let pow = 1n;
+  const step = big.length / small.length;
+  const oneMinusX2: Poly = [1n, 0n, sub(0n, 1n)];
+
   for (let c = 0; c < columnsLde.length; c += 1) {
-    const t = columnsLde[c]!;
-    for (let i = 0; i < big.length; i += 1) {
-      const bit = t[i]!;
-      const constr = mul(bit, sub(bit, 1n));
-      const z = zLde[i]!;
-      const qi = z === 0n ? 0n : mul(constr, inv(z));
-      q[i] = add(q[i]!, mul(pow, qi));
-    }
+    const colLde = columnsLde[c]!;
+    const traceCol = small.map((_, k) => colLde[k * step]!);
+    const interp = interpolateCircle(small, traceCol);
+    const e = newtonToPower(interp.xs, interp.even);
+    const o = newtonToPower(interp.xs, interp.odd);
+    const e2 = polyMul(e, e);
+    const o2 = polyMul(o, o);
+    const ceTerm = polySub(polyAdd(e2, polyMul(oneMinusX2, o2)), e);
+    const coTerm = polySub(polyScale(polyMul(e, o), 2n), o);
+    ce = polyAdd(ce, polyScale(ceTerm, pow));
+    co = polyAdd(co, polyScale(coTerm, pow));
     pow = mul(pow, alpha);
   }
-  return q;
+
+  const qe = polyDivMod(ce, zPoly);
+  const qo = polyDivMod(co, zPoly);
+  if (!qe.r.every((v) => v === 0n) || !qo.r.every((v) => v === 0n)) {
+    throw new Error("booleanity numerator not divisible by trace vanishing polynomial");
+  }
+  return big.map((p) => add(polyEval(qe.q, p.x), mul(p.y, polyEval(qo.q, p.x))));
 }
 
 export function booleanityAlpha(_hash: InternalHash, bitRoot: Uint8Array): M31El {

@@ -575,7 +575,7 @@ export function compileCovenantSuccessor(args: {
         outpointIndex: extras[0]!.tx_pos,
         outpointTransactionHash: hexToBin(extras[0]!.tx_hash),
         sequenceNumber: 0xffffffff,
-        unlockingBytecode: cqzKernelUnlocking(carrierPacked),
+        unlockingBytecode: cqzKernelUnlocking(Array.isArray(carrierPacked) ? carrierPacked[0]! : carrierPacked),
       },
       ...(includePool
         ? [

@@ -230,13 +230,14 @@ function foldLayerQm31(
   domain: CirclePoint[],
   evals: QM31El[],
   lambda: QM31El,
+  oddShift: boolean,
 ): { domain: CirclePoint[]; evals: QM31El[] } {
   const nextN = evals.length / 2;
   const nextE: QM31El[] = [];
   const nextD: CirclePoint[] = [];
   for (let i = 0; i < nextN; i += 1) {
     const j = partnerIndex(i, evals.length);
-    const folded = foldPairQm31(domain[i]!, evals[i]!, evals[j]!, lambda);
+    const folded = foldPairQm31(domain[i]!, evals[i]!, evals[j]!, lambda, oddShift);
     nextE.push(folded.value);
     nextD.push(folded.domain);
   }
@@ -265,6 +266,8 @@ function commitAndFold(
   let folded = foldLayerSecure(domain0, evals0, λ0);
   let domain = folded.domain;
   let evalsQ = folded.evals;
+  // Layer index r=1 starts here. The Laurent shift e_r = 63,31,15,7,3,1,0 is odd for r=0..5 and even only at r=6.
+  let layerIndex = 1;
   while (evalsQ.length > FRI_FINAL) {
     const tree = new MerkleTree(pairOrderQm(evalsQ), hash);
     trees.push(tree);
@@ -277,9 +280,15 @@ function commitAndFold(
       tree.root,
       new TextEncoder().encode("lambda"),
     );
-    const next = foldLayerQm31(domain, evalsQ, lambda);
+    const next = foldLayerQm31(domain, evalsQ, lambda, layerIndex < 6);
     evalsQ = next.evals;
     domain = next.domain;
+    layerIndex += 1;
+  }
+  for (let i = 1; i < evalsQ.length; i += 1) {
+    if (!qmEq(evalsQ[i]!, evalsQ[0]!)) {
+      throw new Error("FRI final layer is not constant (degree-halving failed)");
+    }
   }
   return { trees, layer0: evals0, qmLayers, final: evalsQ, domains };
 }
@@ -482,9 +491,7 @@ export function proveFri(statement: PoolStatement, witness: FriWitness = {}, opt
   const mix = booleanityMixLde(friCols, small, big, hash, bitRoot);
   const { qLde: occQ, zLde } = algebraicCQuotientLde(statement, small, big, hash);
   const qLde = occQ.map((q, i) => add(q, mix.qLde[i]!));
-  const onC = openingMaskCoeffs(vCommit, hash, "on");
-  const offC = openingMaskCoeffs(vCommit, hash, "off");
-  const tLde = qLde.map((q, i) => add(q, add(evalMaskPoly(onC, i), mul(zLde[i]!, evalMaskPoly(offC, i)))));
+  const tLde = qLde.map((q, i) => add(q, openingMaskAt(vCommit, i, hash, zLde[i]!)));
   const traceTree = new MerkleTree(tLde, hash);
 
   const folded = commitAndFold(hash, digest, big, tLde.slice());
@@ -551,9 +558,7 @@ export function proveFromTLde(
   const big = circleDomain(FRI_N);
   const small = circleDomain(TRACE_LEN);
   const { zLde } = algebraicCQuotientLde(statement, small, big, hash);
-  const onC = openingMaskCoeffs(vCommit, hash, "on");
-  const offC = openingMaskCoeffs(vCommit, hash, "off");
-  const masked = tLde.map((q, i) => add(q, add(evalMaskPoly(onC, i), mul(zLde[i]!, evalMaskPoly(offC, i)))));
+  const masked = tLde.map((q, i) => add(q, openingMaskAt(vCommit, i, hash, zLde[i]!)));
   const traceTree = new MerkleTree(masked, hash);
   const folded = commitAndFold(hash, digest, big, masked);
   const trees = folded.trees;
@@ -656,6 +661,11 @@ export function verifyFri(
   if (proof.version !== FRI_VERSION) return { ok: false, reason: "version" };
   if (proof.queries.length !== FRI_QUERIES) return { ok: false, reason: "query count" };
   if (proof.final.length !== FRI_FINAL) return { ok: false, reason: "final width" };
+  for (let i = 1; i < proof.final.length; i += 1) {
+    if (!qmEq(proof.final[i]!, proof.final[0]!)) {
+      return { ok: false, reason: "final not constant" };
+    }
+  }
   if (!proof.auth) return { ok: false, reason: "missing auth" };
 
   const hash = friHash(opts);
@@ -726,8 +736,14 @@ export function verifyFri(
   }
   const extraC = Array.from({ length: FRI_N }, () => 0n);
   const witNote = witness.spent?.note ?? witness.created?.note;
-  const mixAuth = !proof.authMasked ? openedNote(proof.auth) : undefined;
+  const mixOpened = !proof.authMasked
+    ? proof.auth
+    : opts.viewingKey && opts.viewingKey.length === VIEWING_PAD_LEN
+      ? unmaskAuth(proof.auth, opts.viewingKey)
+      : undefined;
+  const mixAuth = mixOpened ? openedNote(mixOpened) : undefined;
   const mixNote = witNote ?? (mixAuth && mixAuth.rho.length === 32 ? mixAuth : undefined);
+  const haveMixC = Boolean(mixNote);
   if (mixNote) {
     const hashWit = {
       amountSats: mixNote.amountSats,
@@ -757,7 +773,7 @@ export function verifyFri(
     const openMask = proof.viewingCommit
       ? openingMaskAt(proof.viewingCommit, query.index, hash, zAt)
       : 0n;
-    if (mul(sub(query.traceValue, openMask), zAt) !== add(nAt, extraC[query.index]!)) {
+    if (haveMixC && mul(sub(query.traceValue, openMask), zAt) !== add(nAt, extraC[query.index]!)) {
       return { ok: false, reason: "N != Q*Z" };
     }
     if (query.layers[0]!.value !== query.traceValue) {
@@ -805,7 +821,7 @@ export function verifyFri(
       const folded =
         r === 0
           ? foldPairSecure(domain[lo]!, valLo as M31El, valHi as M31El, lambda)
-          : foldPairQm31(domain[lo]!, valLo as QM31El, valHi as QM31El, lambda);
+          : foldPairQm31(domain[lo]!, valLo as QM31El, valHi as QM31El, lambda, r < 6);
       if (r + 1 === query.layers.length) {
         const fi = i % (n / 2);
         if (fi >= proof.final.length || !qmEq(proof.final[fi]!, folded.value)) {

@@ -7,6 +7,8 @@ import { concatBytes, readU64BE, writeU64BE } from "../../pool/bytes.ts";
 import type { FriAuth } from "./air.ts";
 import { defaultInternalHash, type InternalHash } from "./internal-hash.ts";
 import { add, mul } from "./m31.ts";
+import { addPoints, CIRCLE_GEN, CIRCLE_ONE, scalarMul, type CirclePoint } from "./group.ts";
+import { FRI_N } from "./params.ts";
 
 export const VIEWING_TAG = new TextEncoder().encode("PAA1-VIEW-v1");
 export const FRI_OPEN_MASK_TAG = new TextEncoder().encode("fri-open-mask");
@@ -62,10 +64,12 @@ export function openingMaskFelt(commit: Uint8Array, hash: InternalHash = default
   return n % 2147483647n;
 }
 
-/** On-domain index poly degree. Off-domain Z·R uses OPEN_MASK_OFF_DEGREE. */
+/** On-domain polynomial degree in the circle x-coordinate. Off-domain Z·R uses OPEN_MASK_OFF_DEGREE. */
 export const OPEN_MASK_DEGREE = 7;
-/** Off-trace randomizer degree (ePrint 2024/1037 ZH·R). Not a Lean HVZK theorem. */
-export const OPEN_MASK_OFF_DEGREE = 35;
+/** Off-trace randomizer degree (ePrint 2024/1037 ZH·R). With Z(x) of degree 32
+ * this keeps Z·R_off inside the FRI Laurent space [-63, 63] (total degree 62).
+ * Not a Lean HVZK theorem. */
+export const OPEN_MASK_OFF_DEGREE = 30;
 
 function feltFromHash(h: Uint8Array): bigint {
   const n =
@@ -94,19 +98,39 @@ export function openingMaskCoeffs(
   return out;
 }
 
-/** R(index+1) = c0 + c1 x + c2 x^2 + c3 x^3 over M31. Unique per LDE index. */
-export function evalMaskPoly(coeffs: readonly bigint[], index: number): bigint {
-  const x = BigInt((index & 1023) + 1);
+let maskPointsCache: CirclePoint[] | null = null;
+
+/** One LDE domain point: circleDomain(FRI_N)[index]. Cached. */
+export function maskLdePoint(index: number): CirclePoint {
+  if (!maskPointsCache) {
+    const gen = scalarMul(CIRCLE_GEN, 2n ** 21n);
+    const pts: CirclePoint[] = [CIRCLE_ONE];
+    let acc = gen;
+    for (let i = 1; i < FRI_N; i += 1) {
+      pts.push(acc);
+      acc = addPoints(acc, gen);
+    }
+    maskPointsCache = pts;
+  }
+  const p = maskPointsCache[index % FRI_N];
+  if (!p) throw new Error("mask index out of range");
+  return p;
+}
+
+/** Evaluate R(x) = c0 + c1 x + ... at the circle point x-coordinate over M31. */
+export function evalMaskPoly(coeffs: readonly bigint[], x: bigint): bigint {
   let acc = 0n;
-  let pow = 1n;
-  for (const c of coeffs) {
-    acc = (acc + ((c % 2147483647n) * pow)) % 2147483647n;
-    pow = (pow * x) % 2147483647n;
+  for (let i = coeffs.length - 1; i >= 0; i -= 1) {
+    acc = (acc * (x % 2147483647n) + (coeffs[i]! % 2147483647n)) % 2147483647n;
   }
   return acc;
 }
 
-/** R_on(i) + Z(i)·R_off(i). Z=0 on the trace so AIR-on-H is only R_on. */
+/**
+ * R(x(P))_on + Z(P)·R(x(P))_off. A polynomial in the circle point's
+ * x-coordinate, so it is a low-degree circle polynomial on the LDE domain.
+ * Z=0 on the trace so AIR-on-H is only R_on.
+ */
 export function openingMaskAt(
   commit: Uint8Array,
   index: number,
@@ -114,7 +138,8 @@ export function openingMaskAt(
   zAt = 0n,
 ): bigint {
   const h = hash ?? defaultInternalHash();
-  const on = evalMaskPoly(openingMaskCoeffs(commit, h, "on"), index);
+  const x = maskLdePoint(index).x;
+  const on = evalMaskPoly(openingMaskCoeffs(commit, h, "on"), x);
   if (zAt === 0n) return on;
-  return add(on, mul(zAt, evalMaskPoly(openingMaskCoeffs(commit, h, "off"), index)));
+  return add(on, mul(zAt, evalMaskPoly(openingMaskCoeffs(commit, h, "off"), x)));
 }

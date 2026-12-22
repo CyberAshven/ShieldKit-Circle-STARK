@@ -195,7 +195,7 @@ describe("Circle FRI prove/verify", () => {
     const { statement, witness } = depositNote();
     const proof = proveFri(statement, witness);
     assert.equal(proof.version, FRI_VERSION);
-    assert.equal(FRI_VERSION, 9);
+    assert.equal(FRI_VERSION, 12);
     assert.equal(verifyFri(statement, proof).ok, true);
     const v8 = { ...proof, version: 8 };
     const rejected = verifyFri(statement, v8);

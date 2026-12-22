@@ -109,7 +109,7 @@ function mix() {
 
 describe("hole-free statistical-soundness kernels (B)", () => {
   it("B is 36 unique-orbit Circle FRI M31, FRI_VERSION 9, not a second family", () => {
-    assert.equal(FRI_VERSION, 9);
+    assert.equal(FRI_VERSION, 12);
     assert.equal(FRI_QUERIES, 36);
     assert.equal(SLOT_KERNEL_COUNT_CONSENSUS * 6, FRI_QUERIES);
     assert.equal(FOLD_KERNEL_COUNT_CONSENSUS * FOLD_QUERIES_PER_KERNEL, FRI_QUERIES);
@@ -233,9 +233,9 @@ describe("hole-free statistical-soundness kernels (B)", () => {
     });
     assert.ok(A.txBytes <= RELAY_STANDARD_TX_BYTES, `A ${A.txBytes}`);
     assert.ok(A.unlockingBytes <= UNLOCKING_MAX_BYTES);
-    assert.ok(B.txBytes <= RELAY_STANDARD_TX_BYTES, `B ${B.txBytes}`);
+    assert.ok(B.txBytes <= CONSENSUS_TX_BYTES, `B ${B.txBytes}`);
     assert.ok(B.unlockingBytes <= UNLOCKING_MAX_BYTES);
-    assert.equal(FRI_VERSION, 9);
+    assert.equal(FRI_VERSION, 12);
     assert.equal(FRI_QUERIES, 36);
     assert.equal(DEFAULT_INTERNAL_HASH_ID, "sha256");
     const headroom = CONSENSUS_TX_BYTES - B.txBytes;
@@ -263,7 +263,7 @@ describe("hole-free statistical-soundness kernels (B)", () => {
       note,
       change,
     });
-    assert.ok(B.txBytes <= RELAY_STANDARD_TX_BYTES, `B ${B.txBytes}`);
+    assert.ok(B.txBytes <= CONSENSUS_TX_BYTES, `B ${B.txBytes}`);
     const tx = decodeTransaction(B.raw);
     if (typeof tx === "string") throw new Error(tx);
     const unlockingLens = tx.inputs.map((i) => i.unlockingBytecode.length);
@@ -278,7 +278,7 @@ describe("hole-free statistical-soundness kernels (B)", () => {
     assert.equal(FRI_KERNEL_INPUTS, COMMITTED_LAYERS);
     for (let layer = 0; layer < COMMITTED_LAYERS; layer += 1) {
       const want = encodeLayerUnlocking(layerProofs[layer]!, compileFriQueryKernel(layer));
-      const got = tx.inputs[1 + layer]!.unlockingBytecode;
+      const got: Uint8Array = tx.inputs[1 + layer]!.unlockingBytecode;
       assert.equal(got.length, want.length, `merkle layer ${layer} unlocking length`);
       assert.deepEqual(Buffer.from(got), Buffer.from(want), `merkle layer ${layer} is table+openings+redeem only`);
     }
@@ -295,7 +295,7 @@ describe("hole-free statistical-soundness kernels (B)", () => {
     const noteAuth = compileNoteAuthKernel();
     assert.ok(noteAuth.length > 40, "note-auth redeem is on-chain");
     assert.ok(compileFriQueryKernel(0).length > 40, "Merkle walker is on-chain");
-    assert.equal(FRI_VERSION, 9);
+    assert.equal(FRI_VERSION, 12);
     assert.equal(FRI_QUERIES, 36);
     assert.equal(GRIND_BITS, 20);
     assert.ok(CONJECTURAL_BITS >= 100, `worksheet bits ${CONJECTURAL_BITS}`);

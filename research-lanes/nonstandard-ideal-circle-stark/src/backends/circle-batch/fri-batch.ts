@@ -258,7 +258,7 @@ export function proveFri(statement: PoolStatement, witness: FriWitness = {}, opt
   const { qLde, zLde } = algebraicCQuotientLde(statement, small, big, hash);
   const onC = openingMaskCoeffs(vCommit, hash, "on");
   const offC = openingMaskCoeffs(vCommit, hash, "off");
-  const tLde = qLde.map((q, i) => add(q, add(evalMaskPoly(onC, i), mul(zLde[i]!, evalMaskPoly(offC, i)))));
+  const tLde = qLde.map((q, i) => add(q, openingMaskAt(vCommit, i, hash, zLde[i]!)));
   const traceTree = new MerkleTree(tLde, hash);
 
   let domain = big;
@@ -348,7 +348,7 @@ export function proveFromTLde(
   const { zLde } = algebraicCQuotientLde(statement, small, big, hash);
   const onC = openingMaskCoeffs(vCommit, hash, "on");
   const offC = openingMaskCoeffs(vCommit, hash, "off");
-  const masked = tLde.map((q, i) => add(q, add(evalMaskPoly(onC, i), mul(zLde[i]!, evalMaskPoly(offC, i)))));
+  const masked = tLde.map((q, i) => add(q, openingMaskAt(vCommit, i, hash, zLde[i]!)));
   const traceTree = new MerkleTree(masked, hash);
   let domain = big;
   let evals = masked.slice();

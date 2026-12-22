@@ -1,12 +1,13 @@
 # Argument = vk (nonstandard QM31 family)
 
 ```
-family = circle-fri-m31-qm31-t64-b16-q36-g20-fri11-5d7bac107945d433cf00d8a3affd875f07587f33e03d5551c432ca8f86453f54
-vk = (none until every RULES.md line holds)
-rulesSha256 = 5d7bac107945d433cf00d8a3affd875f07587f33e03d5551c432ca8f86453f54
+vk = circle-fri-m31-qm31-t64-b16-q36-g20-fri12-bc64c18b9b96e9cb9f692199d0513b7915167ca601f1621b7590a584e04f42fc
+rulesSha256 = bc64c18b9b96e9cb9f692199d0513b7915167ca601f1621b7590a584e04f42fc
 ```
 
 ethSTARK (ePrint 2021/582) query conjecture is named, speculative, not Stwo-128. JS-only `checkBatchSpends` extra notes are unfinished (RULES §3). SHA round-gates (`assertHashTraceConstraints`) are not miner-run.
+
+FRI_VERSION 12 repairs the soundness gap in the earlier fold. Fold pair is now standard FRI on the shifted circle Laurent code `P(z)=z^63 f(z)` with `z^{-1}=x-iy` in CM31: layer 0 folds `(fP,f(-P))` as `even + λ·odd` with the Laurent shift, layers 1..6 use the shift-dependent formulas, and the final layer is constrained constant on both JS and the on-chain fold kernel (`finalConstancyAsm`). The witness mask is a polynomial in the circle x-coordinate with degree 30 outside (`OPEN_MASK_OFF_DEGREE=30`, 156-byte blob), and booleanity uses exact polynomial division `Q=(C_e/Z)(x)+y(C_o/Z)(x)`. Fold QM31 even/odd and CM31 arithmetic are lazy-reduced inside the kernel with canonical fold outputs; the six-query fold kernels are density-padded after the body push so FIRST_PUSH_BODY stays the body, and the kernel OP_SWAPs the dummy to the bottom. Occupancy A compiles at 94,874 B (standard 100 KB), occupancy B at 134,145 B in the measurement mix (single consensus tx), and envelope C at 1,318,453 B across 19 standard hops with pay hop 87,158 B. Chipnet land of B (txid `42526d1e389cc0df27306896e2c378e3a9ebdacaeddda0bc07e8b491e158b5d7`, 133,481 B) was confirmed in block 385751.
 
 **Starting artifact:** [`survey/artifacts/qm31-fri10/`](survey/artifacts/qm31-fri10/) ([`START.md`](START.md)). Chipnet `60d186de…` / 99043 B. FRI10, QM31 124-bit. Packed hex pins sibling RULES `de1f4dcf…`; live compiles pin this RULES. Not the named end (§6 / §7 open).
 
