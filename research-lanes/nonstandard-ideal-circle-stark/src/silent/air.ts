@@ -278,12 +278,12 @@ function checkRounds(rows: M31El[][]): void {
 function checkFlagsAndWiring(rows: M31El[][]): void {
   for (let job = 0; job < JOBS; job += 1) {
     const base = jobBase(job);
-    // C8: flags constant over u=4..19.
-    for (let u = 4; u < 19; u += 1) {
+    // C8: flags constant over u=4..19 (use -1 offsets: compare u=5..19 to u-1).
+    for (let u = 5; u <= 19; u += 1) {
       const cur = rows[base + u]!;
-      const nxt = rows[base + u + 1]!;
+      const prev = rows[base + u - 1]!;
       for (let col = COL.CWLO; col <= COL.CWHI + 1; col += 1) {
-        assertEq(cur[col]!, nxt[col]!, `C8 const job${job} u${u} col${col}`);
+        assertEq(cur[col]!, prev[col]!, `C8 const job${job} u${u} col${col}`);
       }
     }
     const frow = rows[base + 4]!;
