@@ -74,6 +74,8 @@ function successorHex(note: Note) {
     newState: w.statement.newState,
     proof: raw,
     statement: w.statement,
+    note,
+    change: w.created?.note,
     lockKind: "p2sh32",
   });
   return { measured, statement: w.statement, note, d, w, raw };
@@ -93,7 +95,7 @@ describe("hash/PQ note-amount commit", () => {
     assert.deepEqual(commitNote(note), d.statement.noteCommitment);
   });
 
-  it("two different amounts are absent from public successor fields", () => {
+  it("two different amounts are absent from the pool input and the PAA1 cell", () => {
     const a = successorHex({ amountSats: AMT_A, rho: rnd32(), ownerSecret: rnd32() });
     const b = successorHex({ amountSats: AMT_B, rho: rnd32(), ownerSecret: rnd32() });
     for (const built of [a, b]) {

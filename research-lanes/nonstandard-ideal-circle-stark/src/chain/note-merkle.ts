@@ -1,5 +1,7 @@
 import { cashAssemblyToBin } from "@bitauth/libauth";
 import { ZERO32 } from "../pool/bytes.ts";
+import { MERKLE_DEPTH } from "../pool/notes.ts";
+import { HASH_AMOUNT_TAG } from "../amounts/hash-commit.ts";
 
 /**
  * IncrementalMerkle pair: SHA-256(left || right), bit = index&1.
@@ -70,39 +72,19 @@ export function encodeWalkSteps(index: number, path: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** Stack: nf instance owner rho amountCommit spentLeaf spentSteps oldNoteRoot */
-export const SPENT_NOTE_PREIMAGE = `
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_2DUP
-OP_TOALTSTACK
-OP_TOALTSTACK
-OP_CAT
-OP_CAT
-OP_SHA256
-OP_EQUALVERIFY
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_TOALTSTACK
-OP_SWAP
-OP_FROMALTSTACK
-OP_ROT
-OP_ROT
-OP_CAT
-OP_CAT
-OP_SHA256
-OP_FROMALTSTACK
-OP_TUCK
-OP_EQUALVERIFY
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_TOALTSTACK
+/** Walk with a pinned depth: a short or long path must not open another tree level. */
+export const NOTE_MERKLE_WALK_FULL = `
+OP_SIZE <${MERKLE_DEPTH * 33}> OP_NUMEQUALVERIFY
 ${NOTE_MERKLE_WALK}
-OP_FROMALTSTACK
-OP_EQUALVERIFY
+`;
+
+/** Stack: amount8 rho → SHA256(tag || amount8 || rho). Widths are checked by the caller. */
+export const AMOUNT_COMMIT_ASM = `
+OP_CAT
+<0x${Buffer.from(HASH_AMOUNT_TAG).toString("hex")}>
+OP_SWAP
+OP_CAT
+OP_SHA256
 `;
 
 export function compileNoteMerkleWalk(): Uint8Array {

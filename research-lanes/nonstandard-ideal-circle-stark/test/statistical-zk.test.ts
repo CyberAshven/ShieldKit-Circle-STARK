@@ -42,6 +42,7 @@ import { applyDeposit, applyWithdraw } from "../src/pool/transition.ts";
 import { IncrementalMerkle, NullifierSet, type Note } from "../src/pool/notes.ts";
 import { emptyState, encodePublicPaa1, utxoValueFor } from "../src/pool/state.ts";
 import { LAB_PAYOUT_DIGEST } from "../src/chain/payout.ts";
+import { FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
 import { compileCovenantSuccessor } from "../src/chain/covenant-spend.ts";
 import { createLabWallet } from "../src/chain/wallet.ts";
 
@@ -83,7 +84,7 @@ describe("statistical ZK of the published witness", () => {
     assert.equal(verifyFri(d.statement, decoded, {}, { viewingKey: proof.viewingKey }).ok, true);
   });
 
-  it("encodeFriProof and every successor unlocking omit rho/owner", () => {
+  it("encodeFriProof omits rho/owner; the successor opens rho in the note input only, never the owner secret", () => {
     const note: Note = { amountSats: 0x0a1b2c3d4e5f6071n, rho: rnd32(), ownerSecret: rnd32() };
     const d = applyDeposit(machine(), note);
     const w = applyWithdraw(d.machine, note, d.index, LAB_PAYOUT_DIGEST, note.amountSats / 4n);
@@ -110,12 +111,15 @@ describe("statistical ZK of the published witness", () => {
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       lockKind: "p2sh32",
     });
     const tx = decodeTransaction(measured.raw);
     if (typeof tx === "string") throw new Error(tx);
-    for (const input of tx.inputs) {
-      assert.equal(containsBytes(input.unlockingBytecode, note.rho), false);
+    const noteInput = 1 + FRI_KERNEL_INPUTS + 3;
+    for (const [i, input] of tx.inputs.entries()) {
+      assert.equal(containsBytes(input.unlockingBytecode, note.rho), i === noteInput, `rho in input ${i}`);
       assert.equal(containsBytes(input.unlockingBytecode, note.ownerSecret), false);
       assert.equal(containsBytes(input.unlockingBytecode, inner.viewingKey!), false);
     }

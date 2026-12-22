@@ -1,236 +1,223 @@
 /**
- * Envelope C on the 2026 VM, with full transaction context.
- *
- * These exist because the tape-hop path had no VM coverage and shipped seven
- * separate defects that only surfaced on chain: missing per-hop kernels, a bare
- * OP_DROP OP_1 carrier lock (CLEANSTACK), no NFT for cqz to read (OP_SPLIT on an
- * empty item), dust-valued token outputs, a token-carrying tape tip (NULLFAIL),
- * and a pool covenant that did not expect note-auth at 4 slots (OP_EQUALVERIFY).
- *
- * `evaluateBch2026` cannot catch any of them: it uses
- * createTestAuthenticationProgramBch, which has no transaction, so every
- * introspection kernel fails there regardless. These tests run the real VM over a
- * whole transaction with real source outputs.
+ * Envelope C on the 2026 VM, whole transactions with real source outputs: every
+ * tape hop, then the pay hop, for a single note and for a batch. The negatives
+ * change one source output or one byte of an accepted transaction.
  */
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import { createVirtualMachineBch2026, decodeTransaction, hash256 } from "@bitauth/libauth";
-import { compileChainedWithdraw, QUERIES_PER_TAPE_HOP } from "../src/chain/chained.ts";
-import { runMixSuccessor } from "../src/pool/mix-successor.ts";
+import { before, describe, it } from "node:test";
+import { createVirtualMachineBch2026, decodeTransaction, type TransactionCommon } from "@bitauth/libauth";
+import { compileChainedWithdraw, tapeHopKernelLocks, tapePlan, TAPE_HOPS } from "../src/chain/chained.ts";
+import { compileNoteAuthStepLockP2sh32, stepPlan } from "../src/chain/note-auth-step-kernel.ts";
+import { runBatchSuccessor, runMixSuccessor } from "../src/pool/mix-successor.ts";
 import { createLabWallet, p2pkhLockingOf } from "../src/chain/wallet.ts";
-import { encodePublicPaa1, utxoValueFor } from "../src/pool/state.ts";
-import { FRI_QUERIES } from "../src/backends/circle/params.ts";
-import { compileFriQueryLockP2sh32 } from "../src/chain/fri-kernel.ts";
-import { compileCqzLockP2sh32, compileSlotsLockP2sh32, SLOT_KERNEL_COUNT } from "../src/chain/air-cqz.ts";
-import { compileFoldLockP2sh32, foldBooleanityPins } from "../src/chain/fold-kernel.ts";
-import { compileBooleanityLockP2sh32, BOOL_KERNEL_COUNT, BOOL_SHARD_QUERIES } from "../src/chain/booleanity-kernel.ts";
+import { encodePublicPaa1, utxoValueFor, type AnyAmountState } from "../src/pool/state.ts";
+import { SLOT_KERNEL_COUNT } from "../src/chain/air-cqz.ts";
 import { FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
-import { compileGrindLockP2sh32 } from "../src/chain/grind-kernel.ts";
-import { compileAlgebraicCLockP2sh32 } from "../src/chain/algebraic-c-kernel.ts";
-import { compileNoteAuthLockP2sh32 } from "../src/chain/note-auth-kernel.ts";
-import { proofCargoLock } from "../src/chain/proof-cargo.ts";
-import { poolLockP2sh32 } from "../src/chain/covenant-p2s.ts";
-import { tapeTipLockChain, tapeTipRedeemChain } from "../src/chain/tape-tip.ts";
-import { TAPE_HOP_OUT_SATS } from "../src/chain/envelope.ts";
+import { poolKernelLocks, poolLockP2sh32 } from "../src/chain/covenant-p2s.ts";
+import { RELAY_STANDARD_TX_BYTES, TAPE_HOP_OUT_SATS } from "../src/chain/envelope.ts";
 
 const CAT = new Uint8Array(32).fill(0x33);
-const FUNDER = "ab".repeat(32);
-const GEN = "dd".repeat(32);
-const POOL = "33".repeat(32);
-const TAPE_VALUE = 300_000;
+const OTHER_CAT = new Uint8Array(32).fill(0x44);
 const KERNEL_SATS = 1000n;
+const FEE_VALUE = 200_000;
+const wallet = createLabWallet();
 
-function buildChain() {
+type Output = { lockingBytecode: Uint8Array; valueSatoshis: bigint; token?: unknown };
+type Built = {
+  chain: ReturnType<typeof compileChainedWithdraw>;
+  tape: ReturnType<typeof tapePlan>;
+  oldState: AnyAmountState;
+  poolLock: Uint8Array;
+  payLocks: Uint8Array[];
+  batched: boolean;
+};
+
+const token = (state: AnyAmountState, category = CAT) => ({
+  amount: 0n,
+  category,
+  nft: { capability: "mutable" as const, commitment: encodePublicPaa1(state) },
+});
+const poolOf = (state: AnyAmountState) => ({
+  tx_hash: "33".repeat(32),
+  tx_pos: 0,
+  value: utxoValueFor(state),
+  category: CAT,
+  commitment: encodePublicPaa1(state),
+});
+
+function single(): Built {
   const mix = runMixSuccessor({ depositCount: 6, withdrawSats: 1_000n });
-  const wallet = createLabWallet();
-  const tapeHops = Math.ceil(FRI_QUERIES / QUERIES_PER_TAPE_HOP);
-  const old = encodePublicPaa1(mix.oldState);
-  const groups = Array.from({ length: tapeHops }, (_, g) => {
-    const base = g * 15;
-    const at = (i: number) => ({ tx_hash: FUNDER, tx_pos: base + i, value: Number(KERNEL_SATS) });
-    return {
-      fri: Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => at(i)),
-      extra: Array.from({ length: g < 3 ? 6 : 5 }, (_, i) => at(10 + i)),
-      carrier: { tx_hash: GEN, tx_pos: 2 + g, value: Number(TAPE_HOP_OUT_SATS) },
-    };
-  });
-  const chain = compileChainedWithdraw({
-    wallet,
-    tapeKernels: groups,
-    tapeUtxo: { tx_hash: "11".repeat(32), tx_pos: 0, value: TAPE_VALUE },
-    hops: tapeHops + 1,
-    digest: hash256(mix.proof),
-    proof: mix.proof,
-    pool: { tx_hash: POOL, tx_pos: 0, value: utxoValueFor(mix.oldState), category: CAT, commitment: old },
-    newState: mix.newState,
-    statement: mix.statement,
-    kernelUtxos: Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => ({ tx_hash: "cc".repeat(32), tx_pos: i, value: 1000 })),
-    extraKernels: Array.from({ length: 9 }, (_, i) => ({ tx_hash: "cc".repeat(32), tx_pos: FRI_KERNEL_INPUTS + i, value: 1000 })),
-    note: mix.spent.note,
-    change: mix.witness.created?.note,
-  });
-  return { chain, mix, wallet, old, tapeHops, tips: tapeTipLockChain(hash256(mix.proof), tapeHops) };
+  const tape = tapePlan({ statement: mix.statement, proof: mix.proof });
+  return {
+    chain: compileChainedWithdraw({
+      wallet,
+      proof: mix.proof,
+      pool: poolOf(mix.oldState),
+      newState: mix.newState,
+      statement: mix.statement,
+      note: mix.spent.note,
+      change: mix.witness.created?.note,
+    }),
+    tape,
+    oldState: mix.oldState,
+    poolLock: poolLockP2sh32({
+      slotKernels: SLOT_KERNEL_COUNT,
+      tape: { doneLock: tape.doneLocks[TAPE_HOPS - 1]!, digest: tape.digest },
+    }),
+    payLocks: poolKernelLocks({ slotKernels: SLOT_KERNEL_COUNT }),
+    batched: false,
+  };
 }
 
-/** Source outputs for a tape hop: carrier, FRI, cqz, folds, slots, optional booleanity, tip. */
-function tapeSourceOutputs(args: {
-  q0: number;
-  hopIndex: number;
-  old: Uint8Array;
-  wallet: ReturnType<typeof createLabWallet>;
-  prevTape: bigint;
-  carrierToken?: boolean;
-  tipLock?: Uint8Array;
-}) {
-  const completeness = args.hopIndex < BOOL_KERNEL_COUNT;
-  const prefixN = 1;
-  const foldN = 2;
-  const slotN = 2;
-  const boolInput0 = 1 + FRI_KERNEL_INPUTS + prefixN + foldN + slotN;
-  const fold0Pins = completeness ? foldBooleanityPins(boolInput0, args.hopIndex, 1) : [];
-  const carrier = {
-    lockingBytecode: proofCargoLock(),
-    valueSatoshis: TAPE_HOP_OUT_SATS,
-    ...(args.carrierToken === false
-      ? {}
-      : { token: { amount: 0n, category: CAT, nft: { capability: "mutable" as const, commitment: args.old } } }),
+function batch(noteCount: number): Built {
+  const b = runBatchSuccessor({ depositCount: Math.max(6, noteCount), noteCount });
+  const plan = stepPlan({
+    oldNfRoot: b.oldState.nullifierRoot,
+    oldNoteRoot: b.oldState.noteRoot,
+    poolInstanceId: b.oldState.poolInstanceId,
+    spends: b.spends,
+  });
+  const tape = tapePlan({ statement: b.statement, proof: b.proof, batched: true });
+  const stepLocks = plan.spends.map(compileNoteAuthStepLockP2sh32);
+  return {
+    chain: compileChainedWithdraw({
+      wallet,
+      proof: b.proof,
+      pool: poolOf(b.oldState),
+      newState: b.newState,
+      statement: b.statement,
+      batch: plan.spends,
+      extraPayouts: b.payouts,
+      feeUtxo: { tx_hash: "ee".repeat(32), tx_pos: 0, value: FEE_VALUE },
+    }),
+    tape,
+    oldState: b.oldState,
+    poolLock: poolLockP2sh32({
+      slotKernels: SLOT_KERNEL_COUNT,
+      stepLocks,
+      tape: { doneLock: tape.doneLocks[TAPE_HOPS - 1]!, digest: tape.digest },
+    }),
+    payLocks: poolKernelLocks({ slotKernels: SLOT_KERNEL_COUNT, stepLocks }),
+    batched: true,
   };
+}
+
+function txOf(built: Built, i: number): TransactionCommon {
+  const tx = decodeTransaction(built.chain.hops[i]!.raw);
+  if (typeof tx === "string") throw new Error(tx);
+  return tx;
+}
+const kernels = (locks: Uint8Array[]): Output[] =>
+  locks.map((lockingBytecode) => ({ lockingBytecode, valueSatoshis: KERNEL_SATS }));
+/** The previous hop's real output, so the chain is checked as a chain. */
+const doneOutput = (built: Built, i: number): Output => txOf(built, i).outputs[0]!;
+
+function hopSources(built: Built, i: number): Output[] {
   return [
-    carrier,
-    ...Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => ({
-      lockingBytecode: compileFriQueryLockP2sh32(i),
-      valueSatoshis: KERNEL_SATS,
-    })),
-    { lockingBytecode: compileCqzLockP2sh32(), valueSatoshis: KERNEL_SATS },
-    { lockingBytecode: compileFoldLockP2sh32(1, args.q0, fold0Pins), valueSatoshis: KERNEL_SATS },
-    { lockingBytecode: compileFoldLockP2sh32(1, args.q0 + 1), valueSatoshis: KERNEL_SATS },
-    { lockingBytecode: compileSlotsLockP2sh32(args.q0), valueSatoshis: KERNEL_SATS },
-    { lockingBytecode: compileSlotsLockP2sh32(args.q0 + 1), valueSatoshis: KERNEL_SATS },
-    ...(completeness
-      ? [{ lockingBytecode: compileBooleanityLockP2sh32(args.hopIndex * BOOL_SHARD_QUERIES), valueSatoshis: KERNEL_SATS }]
-      : []),
-    { lockingBytecode: args.tipLock ?? p2pkhLockingOf(args.wallet), valueSatoshis: args.prevTape },
+    { lockingBytecode: built.tape.hopLocks[i]!, valueSatoshis: TAPE_HOP_OUT_SATS, token: token(built.oldState) },
+    ...kernels(tapeHopKernelLocks(i, !built.batched)),
+    ...(i === 0 ? [] : [doneOutput(built, i - 1)]),
   ];
 }
+function paySources(built: Built): Output[] {
+  return [
+    { lockingBytecode: built.poolLock, valueSatoshis: utxoValueFor(built.oldState), token: token(built.oldState) },
+    ...kernels(built.payLocks),
+    ...(built.batched ? [{ lockingBytecode: p2pkhLockingOf(wallet), valueSatoshis: BigInt(FEE_VALUE) }] : []),
+    doneOutput(built, TAPE_HOPS - 1),
+  ];
+}
+function verify(transaction: TransactionCommon, sourceOutputs: Output[]): string {
+  assert.equal(transaction.inputs.length, sourceOutputs.length, "input count");
+  const r = createVirtualMachineBch2026(true).verify({ transaction, sourceOutputs } as never);
+  return r === true ? "ok" : String(r);
+}
+/** Input 0 is the hop covenant or the pool covenant. */
+const rejectedByCovenant = (tx: TransactionCommon, sources: Output[], why: string) => {
+  const vm = createVirtualMachineBch2026(true);
+  const state = vm.evaluate({ inputIndex: 0, transaction: tx, sourceOutputs: sources } as never);
+  assert.notEqual(vm.stateSuccess(state), true, why);
+  assert.notEqual(verify(tx, sources), "ok", why);
+};
 
-describe("envelope C on the 2026 VM (full transaction context)", () => {
-  it("every tape hop verifies with its sibling NFT and absolute-index fold/slot locks", { timeout: 400_000 }, () => {
-    const { chain, wallet, old, tips } = buildChain();
-    const vm = createVirtualMachineBch2026(true);
-    let checked = 0;
-    for (const hop of chain.hops) {
-      if (hop.role !== "tape") continue;
-      const tx = decodeTransaction(hop.raw);
-      if (typeof tx === "string") throw new Error(tx);
-      const sourceOutputs = tapeSourceOutputs({
-        q0: hop.index * QUERIES_PER_TAPE_HOP,
-        hopIndex: hop.index,
-        old,
-        wallet,
-        prevTape: hop.index === 0 ? BigInt(TAPE_VALUE) : TAPE_HOP_OUT_SATS,
-        tipLock: tips[hop.index],
-      });
-      assert.equal(tx.inputs.length, sourceOutputs.length, `hop ${hop.index} input count`);
-      assert.equal(vm.verify({ transaction: tx, sourceOutputs }), true, `tape hop ${hop.index} must verify`);
-      checked += 1;
+describe("envelope C on the 2026 VM", { timeout: 900_000 }, () => {
+  let one: Built;
+  let three: Built;
+  before(() => {
+    one = single();
+    three = batch(3);
+  });
+
+  it("single note: 18 tape hops and the pay hop verify, all standard-size", () => {
+    assert.equal(TAPE_HOPS, 18);
+    for (let i = 0; i < TAPE_HOPS; i += 1) assert.equal(verify(txOf(one, i), hopSources(one, i)), "ok", `hop ${i}`);
+    assert.equal(verify(txOf(one, TAPE_HOPS), paySources(one)), "ok", "pay hop");
+    for (const h of one.chain.hops) assert.ok(h.txBytes <= RELAY_STANDARD_TX_BYTES, `hop ${h.index} ${h.txBytes}`);
+  });
+
+  it("batch of 3: every hop verifies, and the pay hop runs all three note checks", () => {
+    for (let i = 0; i < TAPE_HOPS; i += 1) assert.equal(verify(txOf(three, i), hopSources(three, i)), "ok", `hop ${i}`);
+    assert.equal(verify(txOf(three, TAPE_HOPS), paySources(three)), "ok", "pay hop");
+    assert.ok(three.chain.hops[TAPE_HOPS]!.txBytes <= RELAY_STANDARD_TX_BYTES);
+  });
+
+  it("a batch too large for a standard pay hop is refused when it is built", () => {
+    assert.throws(() => batch(20), /C pay hop \d+ > 100000 \(20 notes; split the batch\)/);
+  });
+
+  it("the pool rejects a last input that only copies the done lock", () => {
+    for (const built of [one, three]) {
+      const tx = txOf(built, TAPE_HOPS);
+      const sources = paySources(built);
+      const done = sources.pop()!;
+      const { token: _token, ...bare } = done;
+      rejectedByCovenant(tx, [...sources, bare], "no token");
+      rejectedByCovenant(tx, [...sources, { ...done, token: token(built.oldState, OTHER_CAT) }], "another category");
+      rejectedByCovenant(tx, [...sources, { ...done, lockingBytecode: built.tape.doneLocks[TAPE_HOPS - 2]! }], "an earlier hop");
     }
-    assert.equal(checked, 18, "18 tape hops carry the 36 unique-orbit queries");
   });
 
-  it("a tokenless carrier breaks cqz: it has no PAA1 commitment to bind against", { timeout: 400_000 }, () => {
-    const { chain, wallet, old } = buildChain();
-    const hop = chain.hops.find((h) => h.role === "tape" && h.index === 0)!;
-    const tx = decodeTransaction(hop.raw);
+  it("a hop rejects a previous hop that is missing, skipped or token-less", () => {
+    const tx = txOf(one, 5);
+    const sources = hopSources(one, 5);
+    const done = sources.pop()!;
+    const { token: _token, ...bare } = done;
+    rejectedByCovenant(tx, [...sources, bare], "no token");
+    rejectedByCovenant(tx, [...sources, { ...done, lockingBytecode: one.tape.doneLocks[3]! }], "hop 4 skipped");
+  });
+
+  it("a hop rejects a verifier kernel swapped for another lock", () => {
+    const tx = txOf(one, 4);
+    for (const at of [1, FRI_KERNEL_INPUTS + 1, FRI_KERNEL_INPUTS + 2, FRI_KERNEL_INPUTS + 5]) {
+      const sources = hopSources(one, 4);
+      sources[at] = { lockingBytecode: Uint8Array.of(0x75, 0x51), valueSatoshis: KERNEL_SATS };
+      rejectedByCovenant(tx, sources, `kernel at input ${at}`);
+    }
+  });
+
+  it("a hop rejects its token leaving for any other lock, or a second output", () => {
+    const sources = hopSources(one, 4);
+    const moved = txOf(one, 4);
+    moved.outputs[0] = { ...moved.outputs[0]!, lockingBytecode: one.tape.doneLocks[17]! };
+    rejectedByCovenant(moved, sources, "straight to the last done lock");
+    const extra = txOf(one, 4);
+    extra.outputs.push({ lockingBytecode: p2pkhLockingOf(wallet), valueSatoshis: 1_000n });
+    rejectedByCovenant(extra, sources, "second output");
+  });
+
+  it("hops and the pool reject a proof carrier with another digest", () => {
+    for (const [i, sources] of [[4, hopSources(one, 4)], [TAPE_HOPS, paySources(one)]] as const) {
+      const tx = txOf(one, i);
+      const u = new Uint8Array(tx.inputs[0]!.unlockingBytecode);
+      u[200]! ^= 1;
+      tx.inputs[0] = { ...tx.inputs[0]!, unlockingBytecode: u };
+      rejectedByCovenant(tx, sources, `carrier of hop ${i}`);
+    }
+  });
+
+  it("the reclaim transaction spends the last done output", () => {
+    const tx = decodeTransaction(one.chain.timeout.raw);
     if (typeof tx === "string") throw new Error(tx);
-    // Same hop, but input 0 carries no token — the shape that shipped before the
-    // sibling NFTs and drew "Invalid OP_SPLIT range (code 16)" from BCHN.
-    const { tips: t2 } = buildChain();
-    const sourceOutputs = tapeSourceOutputs({ q0: 0, hopIndex: 0, old, wallet, prevTape: BigInt(TAPE_VALUE), carrierToken: false, tipLock: t2[0] });
-    const r = createVirtualMachineBch2026(true).verify({ transaction: tx, sourceOutputs });
-    assert.notEqual(r, true, "cqz must reject a carrier with no token commitment");
-  });
-
-  it("the pay hop verifies against a pool lock that expects note-auth at 4 slots", { timeout: 400_000 }, () => {
-    const { chain, mix, wallet, old, tips, tapeHops } = buildChain();
-    const pay = chain.hops[chain.payIndex]!;
-    const tx = decodeTransaction(pay.raw);
-    if (typeof tx === "string") throw new Error(tx);
-    const sourceOutputs = [
-      {
-        lockingBytecode: poolLockP2sh32({ slotKernels: SLOT_KERNEL_COUNT, forceNoteAuth: true, tapeTipLock: tips[tapeHops] }),
-        valueSatoshis: BigInt(utxoValueFor(mix.oldState)),
-        token: { amount: 0n, category: CAT, nft: { capability: "mutable" as const, commitment: old } },
-      },
-      ...Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => ({
-        lockingBytecode: compileFriQueryLockP2sh32(i),
-        valueSatoshis: KERNEL_SATS,
-      })),
-      { lockingBytecode: compileCqzLockP2sh32(), valueSatoshis: KERNEL_SATS },
-      { lockingBytecode: compileGrindLockP2sh32(), valueSatoshis: KERNEL_SATS },
-      { lockingBytecode: compileAlgebraicCLockP2sh32(), valueSatoshis: KERNEL_SATS },
-      { lockingBytecode: compileNoteAuthLockP2sh32(), valueSatoshis: KERNEL_SATS },
-      { lockingBytecode: compileFoldLockP2sh32(1, 0), valueSatoshis: KERNEL_SATS },
-      ...Array.from({ length: SLOT_KERNEL_COUNT }, (_, i) => ({
-        lockingBytecode: compileSlotsLockP2sh32(i),
-        valueSatoshis: KERNEL_SATS,
-      })),
-      { lockingBytecode: tips[tapeHops]!, valueSatoshis: TAPE_HOP_OUT_SATS },
-    ];
-    assert.equal(tx.inputs.length, sourceOutputs.length, "pay hop input count");
-    assert.equal(createVirtualMachineBch2026(true).verify({ transaction: tx, sourceOutputs }), true);
-  });
-
-  it("the note-auth pool lock differs from the plain one, and A/B locks are unchanged", () => {
-    const plain = poolLockP2sh32({ slotKernels: SLOT_KERNEL_COUNT });
-    const forced = poolLockP2sh32({ slotKernels: SLOT_KERNEL_COUNT, forceNoteAuth: true });
-    assert.notDeepEqual(plain, forced, "forceNoteAuth must change the covenant, not be silently dropped");
-    // Regression: forceNoteAuth once compiled to the same bytes because
-    // compilePoolCovenant did not declare the option and TS allowed the extra
-    // property through a variable. A typecheck cannot catch that; this can.
-    assert.deepEqual(poolLockP2sh32({ slotKernels: SLOT_KERNEL_COUNT, forceNoteAuth: false }), plain);
-  });
-
-  it("the tip lock chain is counted, so hops cannot be skipped or re-digested", () => {
-    const d1 = new Uint8Array(32).fill(0xaa);
-    const d2 = new Uint8Array(32).fill(0xbb);
-    const N = 18;
-    const c1 = tapeTipLockChain(d1, N);
-    const c2 = tapeTipLockChain(d2, N);
-    assert.equal(c1.length, N + 1);
-    // every link distinct: the pay hop demands L(d,N), so it cannot reach back to
-    // the funder's L(d,0) and skip the tape
-    const seen = new Set(c1.map((l) => Buffer.from(l).toString("hex")));
-    assert.equal(seen.size, c1.length, "each hop must have its own tip lock");
-    assert.notDeepEqual(c1[0], c1[N], "funder tip must differ from the terminal tip");
-    assert.notDeepEqual(c1[0], c2[0], "a different digest must give a different chain");
-    // terminal link carries no propagation clause, so it is the shorter redeem
-    const r1 = tapeTipRedeemChain(d1, N);
-    assert.ok(r1[N]!.length < r1[0]!.length, "terminal redeem has no output-1 obligation");
-  });
-
-  it("the pool covenant pins the terminal tip lock", () => {
-    const d = new Uint8Array(32).fill(0xaa);
-    const tip = tapeTipLockChain(d, 18)[18]!;
-    const other = tapeTipLockChain(new Uint8Array(32).fill(0xbb), 18)[18]!;
-    const base = poolLockP2sh32({ slotKernels: SLOT_KERNEL_COUNT, forceNoteAuth: true });
-    const pinned = poolLockP2sh32({ slotKernels: SLOT_KERNEL_COUNT, forceNoteAuth: true, tapeTipLock: tip });
-    const pinnedOther = poolLockP2sh32({ slotKernels: SLOT_KERNEL_COUNT, forceNoteAuth: true, tapeTipLock: other });
-    assert.notDeepEqual(base, pinned, "pinning must change the covenant");
-    assert.notDeepEqual(pinned, pinnedOther, "a different digest must give a different pool lock");
-  });
-
-  it("a tape hop that does not recreate the next tip lock is rejected", { timeout: 400_000 }, () => {
-    const { chain, wallet, old } = buildChain();
-    const hop = chain.hops.find((h) => h.role === "tape" && h.index === 0)!;
-    const tx = decodeTransaction(hop.raw);
-    if (typeof tx === "string") throw new Error(tx);
-    // Model the tip as some other link in the chain. The covenant compares output 1
-    // against the successor of whatever lock is actually being spent, so this must
-    // fail - that is what stops the digest being swapped mid-tape.
-    const wrong = tapeTipLockChain(new Uint8Array(32).fill(0x77), 18)[0]!;
-    const sourceOutputs = tapeSourceOutputs({ q0: 0, hopIndex: 0, old, wallet, prevTape: BigInt(TAPE_VALUE), tipLock: wrong });
-    sourceOutputs[sourceOutputs.length - 1] = { lockingBytecode: wrong, valueSatoshis: BigInt(TAPE_VALUE) };
-    const r = createVirtualMachineBch2026(true).verify({ transaction: tx, sourceOutputs });
-    assert.notEqual(r, true, "spending a foreign tip lock must not verify");
+    assert.equal(verify(tx, [doneOutput(one, TAPE_HOPS - 1)]), "ok");
   });
 });

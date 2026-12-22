@@ -1,18 +1,21 @@
 /**
- * On-chain note Merkle + nullifier-root chain, bound to packed auth digest.
- * Unlocking carries leaf, nf, amountCommit, createdLeaf — not rho/owner/amount8.
+ * On-chain note opening + owner signature + Merkle update + nullifier-root chain.
+ * Unlocking opens amount8, rho and the owner PUBLIC key; the owner secret never
+ * goes on chain. The leaf is public either way, so the opening adds the amount
+ * and rho, not a new link to the deposit.
  * Fold leftover stays pair-bind. AmountCommit bit-LDE compact-walks run here
  * (own density): leaf = A[0:4]‖L[0:4]‖N[0:4]‖T, T from the six fold shards.
  * Miner EQUALVERIFYs those walks against hashBitRoot, matching verifyFri.
  */
 import { cashAssemblyToBin, encodeLockingBytecodeP2sh32, hash256 } from "@bitauth/libauth";
-import { concatBytes, ZERO32 } from "../pool/bytes.ts";
-import { type Note } from "../pool/notes.ts";
+import { concatBytes, writeI64LE, ZERO32 } from "../pool/bytes.ts";
+import { ownerPublicKey, ownerTag, type Note } from "../pool/notes.ts";
+import { noteSigPlaceholder } from "./note-sign.ts";
+import { cachedKernel } from "./asm-opt.ts";
 import {
   extractCellAsm,
   extractRaw32Asm,
   HASH_CELL_COMMIT,
-  SLOT_KERNEL_COUNT,
   AIR_OFF_NET,
   AIR_OFF_HASHBIT,
 } from "./air-cqz.ts";
@@ -36,9 +39,11 @@ import { FRI_QUERIES } from "../backends/circle/params.ts";
 import { noteAuthPublicOpens, type NoteAuthOpens } from "./note-auth-bind.ts";
 export { noteAuthBindHash, noteAuthPublicOpens, noteAuthBindFromStatement } from "./note-auth-bind.ts";
 import {
+  AMOUNT_COMMIT_ASM,
+  EXTRACT_INSTANCE,
   EXTRACT_NF_ROOT,
   EXTRACT_NOTE_ROOT,
-  NOTE_MERKLE_WALK,
+  NOTE_MERKLE_WALK_FULL,
   encodeWalkSteps,
 } from "./note-merkle.ts";
 import { decodeFriProof } from "../backends/circle/fri.ts";
@@ -252,14 +257,10 @@ OP_EQUALVERIFY
  * Occupancy B (21 inputs): grind first push is SHA bit-AIR full merkle paths.
  * AmountCommit 96-col LDE openings live in the 6 fold unlockings. This kernel
  * concatenates T, prefixes A/L/N, and path-walks hashBitRoot.
- * Envelope A (17) and C pay hop (18 = 4-slot + tape) skip this (TXINPUTCOUNT < 21).
+ * Only compiled into the kernel of a layout that carries that data (`shaBit`).
  */
 export const HASH_BIT_CHECK_ASM = `
 ${shaBitWalkFnAsm()}
-OP_TXINPUTCOUNT
-<21>
-OP_GREATERTHANOREQUAL
-OP_IF
 ${shaBitPrefixWantAsm()}
 <9> OP_INPUTBYTECODE
 ${FIRST_PUSH_BODY}
@@ -277,150 +278,215 @@ OP_2DROP
 OP_2DROP
 OP_FROMALTSTACK
 OP_DROP
-OP_ENDIF
 `;
 
+const OLD_NOTE_ROOT = `<0> OP_UTXOTOKENCOMMITMENT ${EXTRACT_NOTE_ROOT}`;
+const NEW_NOTE_ROOT = `<0> OP_OUTPUTTOKENCOMMITMENT ${EXTRACT_NOTE_ROOT}`;
+const OLD_NF_ROOT = `<0> OP_UTXOTOKENCOMMITMENT ${EXTRACT_NF_ROOT}`;
+const NEW_NF_ROOT = `<0> OP_OUTPUTTOKENCOMMITMENT ${EXTRACT_NF_ROOT}`;
+
+/** Copy the item at `depth` and require its width. */
+function pickSized(depth: number, bytes: number): string {
+  return `<${depth}> OP_PICK OP_SIZE <${bytes}> OP_NUMEQUALVERIFY`;
+}
+
 /**
- * Unlocking (bottom→top): spentSteps createdSteps leaf nf amountCommit createdLeaf [shaBlob].
+ * Unlocking (bottom→top):
+ *   sig ownerKey amount8 rho | changeAmount8 changeRho changeOwnerTag |
+ *   spentSteps createdSteps leaf nf amountCommit createdLeaf
+ * The change triple is three empty pushes when no change note is created.
+ *
+ * Checked here, by the miner:
+ *   amountCommit = SHA256(tag || amount8 || rho)
+ *   leaf         = SHA256(amountCommit || rho || SHA256(ownerKey))
+ *   sig          = owner signature over this transaction
+ * DEPOSIT:  amount = pool value increase; an empty slot becomes `leaf`.
+ * WITHDRAW: nf = SHA256(instance || SHA256(ownerKey) || rho), chained into nfRoot;
+ *           the spent leaf becomes zero, so the note cannot be walked again;
+ *           amount = pool value decrease + change amount, change leaf opened too.
+ *
+ * Depths below count from the top:
+ *   0 createdLeaf 1 amountCommit 2 nf 3 leaf 4 createdSteps 5 spentSteps
+ *   6 changeOwnerTag 7 changeRho 8 changeAmount8 9 rho 10 amount8 11 ownerKey 12 sig
  */
 export const NOTE_AUTH_KERNEL_ASM = `
-${HASH_BIT_CHECK_ASM}
+OP_2OVER OP_2OVER
+OP_CAT OP_CAT OP_CAT
+OP_SHA256
 <0> OP_INPUTBYTECODE
 <1> OP_SPLIT OP_NIP
 <2> OP_SPLIT OP_NIP
 OP_DUP
 <${AIR_OFF_NET}> OP_SPLIT OP_NIP
 <32> OP_SPLIT OP_DROP
-OP_TOALTSTACK
-${extractCellAsm(3)}
-OP_TOALTSTACK
-OP_2OVER
-OP_2OVER
-OP_CAT
-OP_CAT
-OP_CAT
-OP_SHA256
-OP_FROMALTSTACK
-OP_SWAP
-OP_FROMALTSTACK
+OP_ROT
 OP_EQUALVERIFY
-OP_TOALTSTACK
-<0> OP_INPUTBYTECODE
-<1> OP_SPLIT OP_NIP
-<2> OP_SPLIT OP_NIP
 ${extractRaw32Asm(HASH_CELL_COMMIT)}
 OP_3 OP_PICK
 OP_EQUALVERIFY
-OP_DROP
+${extractCellAsm(3)}
+OP_TOALTSTACK
+
+${pickSized(10, 8)}
+${pickSized(10, 32)}
+${AMOUNT_COMMIT_ASM}
+OP_2 OP_PICK
+OP_EQUALVERIFY
+OP_OVER
+<10> OP_PICK
+OP_CAT
+${pickSized(12, 33)}
+OP_SHA256
+OP_CAT
+OP_SHA256
+OP_4 OP_PICK
+OP_EQUALVERIFY
+<12> OP_PICK
+<12> OP_PICK
+OP_CHECKSIGVERIFY
+<10> OP_PICK
+OP_BIN2NUM
+OP_DUP
+OP_0 OP_GREATERTHAN
+OP_VERIFY
 OP_FROMALTSTACK
 OP_DUP
-<1>
-OP_NUMEQUAL
+<1> OP_NUMEQUAL
 OP_IF
   OP_DROP
+  <0> OP_OUTPUTVALUE
+  <0> OP_UTXOVALUE
+  OP_SUB
+  OP_NUMEQUALVERIFY
   OP_3 OP_PICK
   OP_EQUALVERIFY
-  OP_DROP
+  OP_SWAP
   ${ZERO32_PUSH}
   OP_EQUALVERIFY
-  OP_ROT
   OP_DROP
-  OP_OVER
   ${ZERO32_PUSH}
-  OP_SWAP
-  ${NOTE_MERKLE_WALK}
-  <0> OP_UTXOTOKENCOMMITMENT
-  ${EXTRACT_NOTE_ROOT}
+  OP_2 OP_PICK
+  ${NOTE_MERKLE_WALK_FULL}
+  ${OLD_NOTE_ROOT}
   OP_EQUALVERIFY
   OP_SWAP
-  ${NOTE_MERKLE_WALK}
-  <0> OP_OUTPUTTOKENCOMMITMENT
-  ${EXTRACT_NOTE_ROOT}
+  ${NOTE_MERKLE_WALK_FULL}
+  ${NEW_NOTE_ROOT}
   OP_EQUALVERIFY
-  <0> OP_UTXOTOKENCOMMITMENT
-  ${EXTRACT_NF_ROOT}
-  <0> OP_OUTPUTTOKENCOMMITMENT
-  ${EXTRACT_NF_ROOT}
+  OP_DROP
+  ${OLD_NF_ROOT}
+  ${NEW_NF_ROOT}
   OP_EQUALVERIFY
 OP_ELSE
-  OP_DROP
-  OP_SWAP
-  OP_DROP
+  <2> OP_NUMEQUALVERIFY
+  <0> OP_UTXOVALUE
+  <0> OP_OUTPUTVALUE
+  OP_SUB
+  OP_DUP
+  OP_0 OP_GREATERTHAN
+  OP_VERIFY
+  OP_SUB
   OP_TOALTSTACK
-  OP_ROT
-  OP_TOALTSTACK
-  OP_TOALTSTACK
-  OP_SWAP
-  ${NOTE_MERKLE_WALK}
+
   <0> OP_UTXOTOKENCOMMITMENT
-  ${EXTRACT_NOTE_ROOT}
-  OP_EQUALVERIFY
-  OP_FROMALTSTACK
-  <0> OP_UTXOTOKENCOMMITMENT
-  ${EXTRACT_NF_ROOT}
-  OP_SWAP
+  ${EXTRACT_INSTANCE}
+  <12> OP_PICK
+  OP_SHA256
+  OP_CAT
+  <10> OP_PICK
   OP_CAT
   OP_SHA256
-  <0> OP_OUTPUTTOKENCOMMITMENT
-  ${EXTRACT_NF_ROOT}
+  OP_3 OP_PICK
   OP_EQUALVERIFY
-  OP_FROMALTSTACK
-  OP_SIZE
-  OP_0 OP_GREATERTHAN
+  ${OLD_NF_ROOT}
+  OP_3 OP_PICK
+  OP_CAT
+  OP_SHA256
+  ${NEW_NF_ROOT}
+  OP_EQUALVERIFY
+
+  OP_3 OP_PICK
+  OP_6 OP_PICK
+  ${NOTE_MERKLE_WALK_FULL}
+  ${OLD_NOTE_ROOT}
+  OP_EQUALVERIFY
+  ${ZERO32_PUSH}
+  OP_6 OP_PICK
+  ${NOTE_MERKLE_WALK_FULL}
+  OP_TOALTSTACK
+
+  OP_4 OP_PICK
+  OP_SIZE OP_NIP
   OP_IF
-    OP_FROMALTSTACK
+    ${pickSized(8, 8)}
+    ${pickSized(8, 32)}
+    ${AMOUNT_COMMIT_ASM}
+    <8> OP_PICK
+    OP_CAT
+    ${pickSized(7, 32)}
+    OP_CAT
+    OP_SHA256
     OP_OVER
-    ${ZERO32_PUSH}
-    OP_SWAP
-    ${NOTE_MERKLE_WALK}
-    <0> OP_UTXOTOKENCOMMITMENT
-    ${EXTRACT_NOTE_ROOT}
     OP_EQUALVERIFY
-    OP_SWAP
-    ${NOTE_MERKLE_WALK}
-    <0> OP_OUTPUTTOKENCOMMITMENT
-    ${EXTRACT_NOTE_ROOT}
+    OP_FROMALTSTACK
+    OP_FROMALTSTACK
+    <10> OP_PICK
+    OP_BIN2NUM
+    OP_DUP
+    OP_0 OP_GREATERTHAN
+    OP_VERIFY
+    OP_NUMEQUALVERIFY
+    ${ZERO32_PUSH}
+    OP_6 OP_PICK
+    ${NOTE_MERKLE_WALK_FULL}
+    OP_EQUALVERIFY
+    OP_DUP
+    OP_5 OP_PICK
+    ${NOTE_MERKLE_WALK_FULL}
+    ${NEW_NOTE_ROOT}
     OP_EQUALVERIFY
   OP_ELSE
-    OP_DROP
-    OP_FROMALTSTACK
-    OP_DROP
-    <0> OP_UTXOTOKENCOMMITMENT
-    ${EXTRACT_NOTE_ROOT}
-    <0> OP_OUTPUTTOKENCOMMITMENT
-    ${EXTRACT_NOTE_ROOT}
+    OP_DUP
+    ${ZERO32_PUSH}
     OP_EQUALVERIFY
+    OP_FROMALTSTACK
+    ${NEW_NOTE_ROOT}
+    OP_EQUALVERIFY
+    OP_FROMALTSTACK
+    OP_0
+    OP_NUMEQUALVERIFY
   OP_ENDIF
+  OP_2DROP
+  OP_2DROP
+  OP_2DROP
 OP_ENDIF
+OP_2DROP
+OP_2DROP
+OP_2DROP
+OP_DROP
 OP_1
 `;
 
-export function compileNoteAuthKernel(): Uint8Array {
-  const bin = cashAssemblyToBin(NOTE_AUTH_KERNEL_ASM);
-  if (typeof bin === "string") throw new Error(`note-auth-kernel: ${bin}`);
-  return bin;
+/** `shaBit`: also walk the SHA bit-AIR openings that envelope B carries. */
+export function compileNoteAuthKernel(shaBit = false): Uint8Array {
+  return cachedKernel(`note-auth-kernel-${shaBit}`, () => {
+    const bin = cashAssemblyToBin(shaBit ? HASH_BIT_CHECK_ASM + NOTE_AUTH_KERNEL_ASM : NOTE_AUTH_KERNEL_ASM);
+    if (typeof bin === "string") throw new Error(`note-auth-kernel: ${bin}`);
+    return bin;
+  });
 }
 
-export function compileNoteAuthLockP2sh32(): Uint8Array {
-  return encodeLockingBytecodeP2sh32(hash256(compileNoteAuthKernel()));
+export function compileNoteAuthLockP2sh32(shaBit = false): Uint8Array {
+  return encodeLockingBytecodeP2sh32(hash256(compileNoteAuthKernel(shaBit)));
 }
 
-export function includeNoteAuth(slotKernels: number, force = false, omit = false): boolean {
-  if (omit && !force) return false;
-  return force || slotKernels > SLOT_KERNEL_COUNT;
-}
-
-export function prefixExtraKernelCount(
-  slotKernels: number,
-  includePool = true,
-  forceNoteAuth = false,
-  omitNoteAuth = false,
-): number {
-  if (!includePool) return forceNoteAuth ? 2 : 1;
-  return includeNoteAuth(slotKernels, forceNoteAuth, omitNoteAuth) ? 4 : 3;
+/** Prefix kernels after the FRI inputs: cqz, grind, algebraicC, note-auth. Tape hops carry cqz only. */
+export function prefixExtraKernelCount(includePool = true): number {
+  return includePool ? 4 : 1;
 }
 
 export function noteAuthKernelUnlocking(args: {
+  shaBit?: boolean;
   note: Note;
   spentIndex: number;
   spentPath: Uint8Array[];
@@ -443,7 +509,15 @@ export function noteAuthKernelUnlocking(args: {
       action: action === "DEPOSIT" && !args.change ? "DEPOSIT" : action,
       poolInstanceId: args.poolInstanceId ?? new Uint8Array(32),
     });
+  const empty = new Uint8Array();
   const payload = concatBytes(
+    pushData(noteSigPlaceholder()),
+    pushData(ownerPublicKey(args.note.ownerSecret)),
+    pushData(writeI64LE(args.note.amountSats)),
+    pushData(args.note.rho),
+    pushData(args.change ? writeI64LE(args.change.amountSats) : empty),
+    pushData(args.change ? args.change.rho : empty),
+    pushData(args.change ? ownerTag(args.change.ownerSecret) : empty),
     pushData(spentSteps),
     pushData(createdSteps),
     pushData(opens.leaf),
@@ -452,11 +526,12 @@ export function noteAuthKernelUnlocking(args: {
     pushData(opens.createdLeaf),
     ...(args.shaLdeBlob && args.shaLdeBlob.length > 0 ? [pushData(args.shaLdeBlob)] : []),
   );
-  const redeem = pushData(compileNoteAuthKernel());
+  const redeem = pushData(compileNoteAuthKernel(args.shaBit));
   return concatBytes(payload, redeem);
 }
 
 export function noteAuthUnlockingFromProof(args: {
+  shaBit?: boolean;
   note: Note;
   change?: Note;
   proof: Uint8Array;
@@ -471,6 +546,7 @@ export function noteAuthUnlockingFromProof(args: {
       ? encodeShaLdeBlob(decoded.hashBitLde)
       : undefined;
   return noteAuthKernelUnlocking({
+    shaBit: args.shaBit,
     note: args.note,
     change: args.change,
     spentIndex: deposit ? auth.createdIndex : auth.index,

@@ -1,6 +1,19 @@
 /**
- * Tape tip lock chain for envelope C. Kept in its own module so both
- * `chained.ts` and `covenant-spend.ts` can use it without a cycle.
+ * Envelope C tape covenants. Own module so `chained.ts` and `covenant-spend.ts`
+ * share it without a cycle.
+ *
+ * Genesis mints one pool-category NFT per tape hop, each under its own hop lock.
+ * A hop spends its NFT as input 0 and moves it to `done[i]`. The next hop, and at
+ * the end the pool, demand the previous `done` output WITH a pool-category token.
+ * Pool-category tokens exist only because genesis minted them, and the hop locks
+ * are the only way out for them, so a `done` token proves the hop really ran:
+ *
+ *   hop[i] requires   input-0 proof carrier hashes to `digest`
+ *                     inputs 1..k are exactly the pinned kernel locks, then done[i-1]
+ *                     one output: the pool-category token, under done[i]
+ *   pool   requires   the same digest, and a pool-category token under done[last]
+ *
+ * A bare lock is not enough: anyone can pay sats to a P2SH32 address.
  */
 import {
   binToHex,
@@ -8,121 +21,59 @@ import {
   encodeLockingBytecodeP2sh32,
   hash256,
 } from "@bitauth/libauth";
+import { concatBytes } from "../pool/bytes.ts";
 
-/**
- * Tape tip lock chain — binds every hop to one digest.
- *
- * Without this the tape is held together only by the wallet's signature: hops
- * chain via plain P2PKH, `tapeCommit` is written to an OP_RETURN no script reads,
- * and BCH cannot introspect an ancestor. See C-BINDING.md.
- *
- * The locks form a counted chain so the digest cannot be swapped and hops cannot
- * be skipped:
- *
- *   L(d, i) for i < N  requires output 1 to be exactly L(d, i+1)
- *   L(d, N)            terminal - the pay hop spends this one
- *
- * A single self-propagating lock would not do: every tip would be identical, so
- * the pay hop could spend the funder's initial tip and skip the whole tape. It
- * also cannot recognise the pay hop by checking for the pool lock, because the
- * pool covenant asserts the tip lock - that is circular. Counting breaks both.
- *
- * Built from the end: index N first, then downwards.
- */
-export function tapeTipRedeemChain(digest: Uint8Array, tapeN: number): Uint8Array[] {
-  const redeems: Uint8Array[] = new Array(tapeN + 1);
-  const compile = (asm: string): Uint8Array => {
-    const bin = cashAssemblyToBin(asm);
-    if (typeof bin === "string") throw new Error(`tape tip redeem: ${bin}`);
-    return bin;
-  };
-  // Terminal. The digest is inside the redeem, so it is inside the P2SH32 hash.
-  redeems[tapeN] = compile(`<0x${binToHex(digest)}> OP_DROP OP_1`);
-  for (let i = tapeN - 1; i >= 0; i -= 1) {
-    const next = binToHex(encodeLockingBytecodeP2sh32(hash256(redeems[i + 1]!)));
-    redeems[i] = compile(
-      `<0x${binToHex(digest)}> OP_DROP <1> OP_OUTPUTBYTECODE <0x${next}> OP_EQUALVERIFY OP_1`,
-    );
-  }
-  return redeems;
+export type TapeCovenant = {
+  digest: Uint8Array;
+  hopRedeems: Uint8Array[];
+  hopLocks: Uint8Array[];
+  doneRedeems: Uint8Array[];
+  doneLocks: Uint8Array[];
+};
+
+function compile(asm: string): Uint8Array {
+  const bin = cashAssemblyToBin(asm);
+  if (typeof bin === "string") throw new Error(`tape covenant: ${bin}`);
+  return bin;
 }
 
-export function tapeTipLockChain(digest: Uint8Array, tapeN: number): Uint8Array[] {
-  return tapeTipRedeemChain(digest, tapeN).map((r) => encodeLockingBytecodeP2sh32(hash256(r)));
+const lockOf = (redeem: Uint8Array) => encodeLockingBytecodeP2sh32(hash256(redeem));
+
+/** `kernelLocks[i]` are hop i's verifier inputs, in input order. */
+export function tapeCovenant(digest: Uint8Array, kernelLocks: readonly Uint8Array[][]): TapeCovenant {
+  if (digest.length !== 32) throw new Error(`tape digest must be 32 bytes, got ${digest.length}`);
+  const doneRedeems = kernelLocks.map((_, i) => compile(`<0x${binToHex(digest)}> <${i}> OP_2DROP OP_1`));
+  const doneLocks = doneRedeems.map(lockOf);
+  const hopRedeems = kernelLocks.map((kernels, i) => {
+    const pinned = i === 0 ? kernels : [...kernels, doneLocks[i - 1]!];
+    const last = pinned.length;
+    return compile(`
+OP_HASH256 <0x${binToHex(digest)}> OP_EQUALVERIFY
+OP_INPUTINDEX OP_0 OP_NUMEQUALVERIFY
+OP_TXINPUTCOUNT <${last + 1}> OP_NUMEQUALVERIFY
+${pinned.map((_, j) => `<${j + 1}> OP_UTXOBYTECODE${j === 0 ? "" : " OP_CAT"}`).join("\n")}
+OP_HASH256 <0x${binToHex(hash256(concatBytes(...pinned)))}> OP_EQUALVERIFY
+${i === 0 ? "" : `<${last}> OP_UTXOTOKENCATEGORY OP_0 OP_UTXOTOKENCATEGORY OP_EQUALVERIFY`}
+OP_TXOUTPUTCOUNT OP_1 OP_NUMEQUALVERIFY
+OP_0 OP_OUTPUTBYTECODE <0x${binToHex(doneLocks[i]!)}> OP_EQUALVERIFY
+OP_0 OP_OUTPUTTOKENCATEGORY OP_0 OP_UTXOTOKENCATEGORY OP_EQUAL
+`);
+  });
+  return { digest, hopRedeems, hopLocks: hopRedeems.map(lockOf), doneRedeems, doneLocks };
 }
 
-/** P2SH32 spend of a tape tip: just the redeem push. */
-export function tapeTipUnlocking(redeem: Uint8Array): Uint8Array {
-  return pushDataLocal(redeem);
+/** P2SH32 spend of a `done` output: just the redeem push. */
+export function tapeDoneUnlocking(redeem: Uint8Array): Uint8Array {
+  return pushRedeem(redeem);
 }
 
-function pushDataLocal(data: Uint8Array): Uint8Array {
+/** Input 0 of a hop: the proof carrier the kernels read, then the hop redeem. */
+export function tapeHopUnlocking(carrierPush: Uint8Array, redeem: Uint8Array): Uint8Array {
+  return concatBytes(carrierPush, pushRedeem(redeem));
+}
+
+function pushRedeem(data: Uint8Array): Uint8Array {
   if (data.length <= 75) return Uint8Array.of(data.length, ...data);
   if (data.length <= 255) return Uint8Array.of(0x4c, data.length, ...data);
   return Uint8Array.of(0x4d, data.length & 0xff, (data.length >> 8) & 0xff, ...data);
-}
-
-/**
- * Root-pinned tape tip chain — option A' (FRI10-BATCH-EXIT.md).
- *
- * Same counted chain as `tapeTipRedeemChain`, plus one extra assertion per hop:
- * the hop's OWN output-0 nullifierRoot must equal the root pinned into its tip.
- *
- * WHY. Envelope C spreads N note-auth kernels across N tape hops, one per hop,
- * because N kernels in one transaction is unsatisfiable. But a tape hop does not
- * *require* a note-auth kernel to be present, its output NFT is a dead end that
- * nothing reads again, and `checkBatchSpends` (air.ts:148) never checks that
- * newState.nullifierRoot is the correct fold - cells 21/22 are assigned but
- * appear in no constraint. So without this the per-hop kernels are unobserved: a
- * prover could skip every one of them and the pool would not notice. The
- * nullifier accumulator is the double-spend defence, so that must not be possible.
- *
- * With the pin, each hop is forced to publish exactly R_{i+1}, and its note-auth
- * kernel independently proves R_{i+1} == SHA256(R_i || nf) for a note that walks
- * to the committed noteRoot. The pool covenant pins R_N (see `finalNfRoot` in
- * covenant-p2s.ts), closing the chain from the pool's old root to its new one.
- *
- * `outRoots[i]` is the root hop `i` must write; length N gives N+1 tips. The
- * terminal tip is byte-identical to the unrooted chain's, so the pay hop spends
- * it exactly as it does today - the final root is the pool covenant's job, not
- * the tip's.
- *
- * nullifierRoot is bytes 96..128 of the 128-byte PAA1 (state.ts:77), so
- * `<96> OP_SPLIT OP_NIP` leaves exactly it.
- */
-export function tapeTipRedeemChainWithRoots(
-  digest: Uint8Array,
-  outRoots: readonly Uint8Array[],
-): Uint8Array[] {
-  const tapeN = outRoots.length;
-  for (const [i, r] of outRoots.entries()) {
-    if (r.length !== 32) throw new Error(`tape tip root ${i} must be 32 bytes, got ${r.length}`);
-  }
-  const redeems: Uint8Array[] = new Array(tapeN + 1);
-  const compile = (asm: string): Uint8Array => {
-    const bin = cashAssemblyToBin(asm);
-    if (typeof bin === "string") throw new Error(`tape tip redeem: ${bin}`);
-    return bin;
-  };
-  // Terminal is unchanged from tapeTipRedeemChain: the pool covenant carries R_N.
-  redeems[tapeN] = compile(`<0x${binToHex(digest)}> OP_DROP OP_1`);
-  for (let i = tapeN - 1; i >= 0; i -= 1) {
-    const next = binToHex(encodeLockingBytecodeP2sh32(hash256(redeems[i + 1]!)));
-    redeems[i] = compile(
-      `<0x${binToHex(digest)}> OP_DROP ` +
-        `<0> OP_OUTPUTTOKENCOMMITMENT <96> OP_SPLIT OP_NIP ` +
-        `<0x${binToHex(outRoots[i]!)}> OP_EQUALVERIFY ` +
-        `<1> OP_OUTPUTBYTECODE <0x${next}> OP_EQUALVERIFY OP_1`,
-    );
-  }
-  return redeems;
-}
-
-export function tapeTipLockChainWithRoots(
-  digest: Uint8Array,
-  outRoots: readonly Uint8Array[],
-): Uint8Array[] {
-  return tapeTipRedeemChainWithRoots(digest, outRoots).map((r) =>
-    encodeLockingBytecodeP2sh32(hash256(r)),
-  );
 }

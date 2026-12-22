@@ -8,7 +8,7 @@ import { commitAmount, HASH_AMOUNT_TAG } from "../amounts/hash-commit.ts";
 import { encodeLe, type M31El } from "../backends/circle/m31.ts";
 import { TRACE_LEN } from "../backends/circle/params.ts";
 import { concatBytes, sha256, writeI64LE, ZERO32 } from "../pool/bytes.ts";
-import { commitNote, nullifierOf, type Note } from "../pool/notes.ts";
+import { commitNote, nullifierOf, ownerTag, type Note } from "../pool/notes.ts";
 import type { NoteAuthOpens } from "./note-auth-bind.ts";
 
 export type NoteAuthWitness = {
@@ -180,10 +180,11 @@ export function witnessMessages(w: NoteAuthWitness): {
 } {
   const amount8 = writeI64LE(w.amountSats);
   const amountCommit = commitAmount(w.amountSats, w.rho);
+  const owner = ownerTag(w.owner);
   return {
     amountCommitMsg: concatBytes(HASH_AMOUNT_TAG, amount8, w.rho),
-    leafMsg: concatBytes(amountCommit, w.rho, w.owner),
-    nfMsg: concatBytes(w.poolInstanceId, w.owner, w.rho),
+    leafMsg: concatBytes(amountCommit, w.rho, owner),
+    nfMsg: concatBytes(w.poolInstanceId, owner, w.rho),
   };
 }
 

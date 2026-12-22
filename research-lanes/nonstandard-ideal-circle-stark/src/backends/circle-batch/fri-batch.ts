@@ -28,8 +28,8 @@ import {
   type InternalHash,
   type InternalHashId,
 } from "../circle/internal-hash.ts";
-import { commitNote, nullifierOf } from "../../pool/notes.ts";
-import { isZero32 } from "../../pool/bytes.ts";
+import { commitNote, IncrementalMerkle, nullifierOf, opensLeaf } from "../../pool/notes.ts";
+import { isZero32, ZERO32 } from "../../pool/bytes.ts";
 import {
   freshViewingKey,
   maskAuth,
@@ -421,7 +421,7 @@ export function mutateTraceAndProve(statement: PoolStatement, bumpIndex: number,
 
 function authPreimageOpen(auth: FriAuth, hash: InternalHash): boolean {
   try {
-    return eq32(auth.leaf, commitNote(openedNote(auth), hash));
+    return opensLeaf(auth.leaf, openedNote(auth), hash);
   } catch {
     return false;
   }
@@ -699,7 +699,8 @@ export function checkAuthsPublicly(
   hash: InternalHash,
 ): { ok: true } | { ok: false; reason: string } {
   if (auths.length === 0) return { ok: false, reason: "no auths" };
-  const root = statement.oldState.noteRoot;
+  // Each spent leaf is cleared before the next path is checked, as in Script.
+  let root = statement.oldState.noteRoot;
   const seen = new Set<number>();
   for (const [i, a] of auths.entries()) {
     if (seen.has(a.index)) return { ok: false, reason: `duplicate note index at auth ${i}` };
@@ -707,6 +708,7 @@ export function checkAuthsPublicly(
     if (!nativeWalk(a.leaf, a.index, a.path, root, hash)) {
       return { ok: false, reason: `auth ${i} membership` };
     }
+    root = IncrementalMerkle.rootFrom(ZERO32, a.index, a.path, hash);
     if (isZero32(a.nullifier)) return { ok: false, reason: `auth ${i} nullifier zero` };
   }
   // The accumulator must advance by exactly these nullifiers, in insertion order.
@@ -714,6 +716,9 @@ export function checkAuthsPublicly(
   for (const a of auths) acc = hash.digest(concatBytes(acc, a.nullifier));
   if (!eq32(acc, statement.newState.nullifierRoot)) {
     return { ok: false, reason: "nullifier root is not the fold of these auths" };
+  }
+  if (!eq32(root, statement.newState.noteRoot)) {
+    return { ok: false, reason: "spent leaves are not cleared" };
   }
   return { ok: true };
 }
@@ -724,7 +729,8 @@ export function checkAuthsAgainstStatement(
   hash: InternalHash,
 ): { ok: true } | { ok: false; reason: string } {
   if (auths.length === 0) return { ok: false, reason: "no auths" };
-  const root = statement.oldState.noteRoot;
+  // Each spent leaf is cleared before the next path is checked, as in Script.
+  let root = statement.oldState.noteRoot;
   const absNet = statement.publicAmountSats < 0n ? -statement.publicAmountSats : 0n;
   const seen = new Set<number>();
   let sum = 0n;
@@ -733,12 +739,13 @@ export function checkAuthsAgainstStatement(
     seen.add(a.index);
     if (a.amountSats <= 0n) return { ok: false, reason: `auth ${i} amount` };
     // leaf must open to the preimage carried in the auth
-    if (!eq32(a.leaf, commitNote(openedNote(a), hash))) {
+    if (!opensLeaf(a.leaf, openedNote(a), hash)) {
       return { ok: false, reason: `auth ${i} leaf preimage` };
     }
     if (!nativeWalk(a.leaf, a.index, a.path, root, hash)) {
       return { ok: false, reason: `auth ${i} membership` };
     }
+    root = IncrementalMerkle.rootFrom(ZERO32, a.index, a.path, hash);
     const nf = nullifierOf(openedNote(a), statement.oldState.poolInstanceId, hash);
     if (isZero32(nf)) return { ok: false, reason: `auth ${i} nullifier` };
     if (!eq32(nf, a.nullifier)) return { ok: false, reason: `auth ${i} nullifier mismatch` };
@@ -764,6 +771,9 @@ export function checkAuthsAgainstStatement(
   for (const a of auths) acc = hash.digest(concatBytes(acc, a.nullifier));
   if (!eq32(acc, statement.newState.nullifierRoot)) {
     return { ok: false, reason: "nullifier root is not the fold of these auths" };
+  }
+  if (!eq32(root, statement.newState.noteRoot)) {
+    return { ok: false, reason: "spent leaves are not cleared" };
   }
   return { ok: true };
 }

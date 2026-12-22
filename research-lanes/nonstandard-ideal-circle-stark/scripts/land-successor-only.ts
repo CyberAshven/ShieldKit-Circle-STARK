@@ -12,26 +12,13 @@ import { IncrementalMerkle, NullifierSet, type Note } from "../src/pool/notes.ts
 import { emptyState, encodePublicPaa1, utxoValueFor } from "../src/pool/state.ts";
 import { loadLabWallet, p2pkhLockingOf } from "../src/chain/wallet.ts";
 import { compileCovenantSuccessor } from "../src/chain/covenant-spend.ts";
-import {
-  compileCqzLockP2sh32,
-  compileSlotsLockP2sh32,
-  SLOT_KERNEL_COUNT,
-  SLOT_KERNEL_COUNT_CONSENSUS,
-  SLOTS_PER_KERNEL,
-} from "../src/chain/air-cqz.ts";
+import { SLOT_KERNEL_COUNT_CONSENSUS } from "../src/chain/air-cqz.ts";
 import { evaluatePoolSuccessorVm } from "../src/chain/vm-verifier.ts";
-import { compileFriQueryLockP2sh32, FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
-import {
-  compileFoldLockP2sh32,
-  foldKernelCount,
-  foldQueriesPerKernel,
-  slotInputsCount,
-} from "../src/chain/fold-kernel.ts";
-import { compileNoteAuthLockP2sh32, prefixExtraKernelCount } from "../src/chain/note-auth-kernel.ts";
+import { FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
+import { foldKernelCount, slotInputsCount } from "../src/chain/fold-kernel.ts";
+import { prefixExtraKernelCount } from "../src/chain/note-auth-kernel.ts";
 import { booleanityKernelCount } from "../src/chain/booleanity-kernel.ts";
-import { compileGrindLockP2sh32 } from "../src/chain/grind-kernel.ts";
-import { compileAlgebraicCLockP2sh32 } from "../src/chain/algebraic-c-kernel.ts";
-import { poolLockP2sh32 } from "../src/chain/covenant-p2s.ts";
+import { poolKernelLocks, poolLockP2sh32 } from "../src/chain/covenant-p2s.ts";
 
 const SLOTS = SLOT_KERNEL_COUNT_CONSENSUS;
 const GENESIS = process.argv[2]!;
@@ -48,7 +35,7 @@ if (!GENESIS || !INSTANCE || !CATEGORY || !KERNELS || !FEE_TX || !Number.isInteg
 }
 
 const extraCount =
-  prefixExtraKernelCount(SLOTS) + foldKernelCount(SLOTS) + slotInputsCount(SLOTS) + booleanityKernelCount(SLOTS);
+  prefixExtraKernelCount() + foldKernelCount(SLOTS) + slotInputsCount(SLOTS) + booleanityKernelCount(SLOTS);
 const fri = [
   { tx_hash: KERNELS, tx_pos: 0, value: 121546 },
   ...Array.from({ length: FRI_KERNEL_INPUTS - 1 }, (_, i) => ({
@@ -111,23 +98,7 @@ const depositTx = compileCovenantSuccessor({
 
 const decoded = decodeTransaction(depositTx.raw);
 if (typeof decoded === "string") throw new Error(decoded);
-const foldN = foldKernelCount(SLOTS);
-const foldQ = foldQueriesPerKernel(SLOTS);
-const slotN = slotInputsCount(SLOTS);
-const kernelLocks = [
-  ...Array.from({ length: FRI_KERNEL_INPUTS }, (_, i) => compileFriQueryLockP2sh32(i)),
-  compileCqzLockP2sh32(),
-  compileGrindLockP2sh32(),
-  compileAlgebraicCLockP2sh32(),
-  compileNoteAuthLockP2sh32(),
-  ...Array.from({ length: foldN }, (_, f) => compileFoldLockP2sh32(foldQ, f * foldQ)),
-  ...Array.from({ length: slotN }, (_, i) =>
-    compileSlotsLockP2sh32(
-      i * (SLOTS > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1),
-      SLOTS > SLOT_KERNEL_COUNT ? SLOTS_PER_KERNEL : 1,
-    ),
-  ),
-];
+const kernelLocks = poolKernelLocks({ slotKernels: SLOTS });
 const poolLock = poolLockP2sh32({ slotKernels: SLOTS });
 const sourceOutputs = [
   {

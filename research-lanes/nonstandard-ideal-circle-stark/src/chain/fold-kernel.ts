@@ -22,7 +22,7 @@ import { foldDefinesAsm, foldQueriesAsm } from "./fold-asm.ts";
 import { fusedRPrepAsm } from "./r-kernel.ts";
 import { SHA_BIT_SHARD_BYTES } from "./sha-bit-air.ts";
 import { BOOL_CHECK_INPUT, compileBooleanityLocks } from "./booleanity-kernel.ts";
-import { peepholeAsm } from "./asm-opt.ts";
+import { cachedKernel, peepholeAsm } from "./asm-opt.ts";
 
 export const FOLD_KERNEL_INPUTS = 1;
 export const FOLD_KERNEL_INDEX = 14;
@@ -301,8 +301,14 @@ export function compileFoldKernel(
   queryIndex = 0,
   pinBooleanity: boolean | FoldPinLock[] = false,
 ): Uint8Array {
-  const bin = cashAssemblyToBin(peepholeAsm(foldKernelAsm(nFold, queryIndex, pinBooleanity)));
-  if (typeof bin === "string") throw new Error(`fold-kernel: ${bin}`);
+  const pins = Array.isArray(pinBooleanity)
+    ? pinBooleanity.map((p) => `${p.index}:${Buffer.from(p.lock).toString("hex")}`).join()
+    : String(pinBooleanity);
+  const bin = cachedKernel(`fold-kernel-${nFold}-${queryIndex}-${pins}`, () => {
+    const compiled = cashAssemblyToBin(peepholeAsm(foldKernelAsm(nFold, queryIndex, pinBooleanity)));
+    if (typeof compiled === "string") throw new Error(`fold-kernel: ${compiled}`);
+    return compiled;
+  });
   if (bin.length >= FOLD_REDEEM_PAD) return bin;
   const pairs = Math.ceil((FOLD_REDEEM_PAD - bin.length) / 2);
   const pad = new Uint8Array(pairs * 2);

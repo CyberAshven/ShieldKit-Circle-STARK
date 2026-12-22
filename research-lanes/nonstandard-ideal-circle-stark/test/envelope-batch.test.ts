@@ -82,15 +82,13 @@ function buildFor(env: Env, noteCount: number) {
   // same way, so newState.nullifierRoot equals the plan's last root.
   const plan = stepPlan({
     oldNfRoot: b.oldState.nullifierRoot,
+    oldNoteRoot: b.oldState.noteRoot,
     poolInstanceId: b.oldState.poolInstanceId,
     spends: b.spends,
   });
   const roots = plan.roots;
   const stepSpends = plan.spends;
-  const stepLocks = stepSpends.map((s) =>
-    compileNoteAuthStepLockP2sh32(s.rIn, s.rOut, s.prevNf),
-  );
-  const finalNfRoot = roots[noteCount]!;
+  const stepLocks = stepSpends.map(compileNoteAuthStepLockP2sh32);
   const nExtras =
     3 + folds + slotInputsCount(env.slots) + booleanityKernelCount(env.slots, env.envelope === "consensus") + noteCount;
   const tx = compileCovenantSuccessor({
@@ -108,7 +106,6 @@ function buildFor(env: Env, noteCount: number) {
     envelope: env.envelope,
     slotKernels: env.slots,
     stepSpends,
-    finalNfRoot,
     // BIND_PAA1 checks withdrawalCount delta == outputCount - 2, so a batch of N
     // needs N payout outputs plus a change output - hence the fee utxo.
     extraPayouts: b.payouts.map((p) => ({ lockingBytecode: p.lockingBytecode, sats: p.sats })),
@@ -121,7 +118,7 @@ function buildFor(env: Env, noteCount: number) {
       value: 1000,
     })),
   });
-  return { b, roots, stepSpends, stepLocks, finalNfRoot, tx, noteCount, env, folds };
+  return { b, roots, stepSpends, stepLocks, tx, noteCount, env, folds };
 }
 
 function sourceOutputsFor(built: ReturnType<typeof buildFor>, stepLocks: Uint8Array[]) {
@@ -129,7 +126,6 @@ function sourceOutputsFor(built: ReturnType<typeof buildFor>, stepLocks: Uint8Ar
     {
       lockingBytecode: poolLockP2sh32({
         slotKernels: built.env.slots,
-        finalNfRoot: built.finalNfRoot,
         stepLocks,
       }),
       valueSatoshis: BigInt(utxoValueFor(built.b.oldState)),
@@ -200,8 +196,7 @@ describe("envelope B: N notes walked on chain in one consensus transaction", () 
     const rawHex = Buffer.from(built.tx.raw).toString("hex");
     assert.ok(built.stepSpends.length >= 2, "N≥2 on-chain step kernels");
     for (const sp of built.stepSpends) {
-      assert.equal(rawHex.includes(Buffer.from(sp.note.rho).toString("hex")), false, "batch unlocking silent rho");
-      assert.equal(rawHex.includes(Buffer.from(sp.note.ownerSecret).toString("hex")), false, "batch unlocking silent owner");
+      assert.equal(rawHex.includes(Buffer.from(sp.note.ownerSecret).toString("hex")), false, "the owner secret stays off chain");
     }
     assert.ok(built.tx.txBytes <= 1_000_000, `batch B txBytes ${built.tx.txBytes}`);
     const sourceOutputs = sourceOutputsFor(built, built.stepLocks);
@@ -241,13 +236,12 @@ describe("envelope B: N notes walked on chain in one consensus transaction", () 
     const built = buildFor(ENV_B, 3);
     const withSteps = poolLockP2sh32({
       slotKernels: SLOTS,
-      finalNfRoot: built.finalNfRoot,
       stepLocks: built.stepLocks,
     });
     const plain = poolLockP2sh32({ slotKernels: SLOTS });
     assert.notDeepEqual(withSteps, plain, "a batched covenant must differ from FRI9's");
     // and the transaction must not be carrying the audited lock anywhere
-    const noteLock = Buffer.from(compileNoteAuthLockP2sh32()).toString("hex");
+    const noteLock = Buffer.from(compileNoteAuthLockP2sh32(true)).toString("hex");
     const outs = sourceOutputsFor(built, built.stepLocks);
     assert.equal(
       outs.some((o) => Buffer.from(o.lockingBytecode).toString("hex") === noteLock),
@@ -261,12 +255,23 @@ describe("envelope B: N notes walked on chain in one consensus transaction", () 
     const tx = decodeTransaction(built.tx.raw);
     if (typeof tx === "string") throw new Error(tx);
     assert.equal(
-      verdict(tx, sourceOutputsFor(built, built.stepLocks), true),
+      verdict(tx, sourceOutputsFor(built, built.stepLocks), built.env.standard),
       true,
-      "8 notes in one standard transaction must verify",
+      "8 notes in one consensus transaction must verify",
     );
     assert.ok(built.tx.txBytes <= 1_000_000, `8-note B must fit one consensus tx (${built.tx.txBytes})`);
     assert.ok(built.tx.txBytes < 1_000_000, `B stays under 1 MB (${built.tx.txBytes})`);
+  });
+
+  it("the pool must be input 0: the same inputs in another order are rejected", () => {
+    const built = buildFor(ENV_B, 2);
+    const tx = decodeTransaction(built.tx.raw);
+    if (typeof tx === "string") throw new Error(tx);
+    const outs = sourceOutputsFor(built, built.stepLocks);
+    const last = tx.inputs.length - 1;
+    const swap = <T,>(xs: readonly T[]): T[] => xs.map((x, i) => (i === 0 ? xs[last]! : i === last ? xs[0]! : x));
+    assert.equal(verdict(tx, outs, built.env.standard), true, "the honest order verifies");
+    assert.notEqual(verdict({ ...tx, inputs: swap(tx.inputs) }, swap(outs), built.env.standard), true);
   });
 
   it("NON-BATCHED: a 1-note batch is the same path and still verifies", () => {
@@ -294,7 +299,7 @@ describe("envelope B: N notes walked on chain in one consensus transaction", () 
   });
 
   it("FRI9's unbatched covenant is untouched", () => {
-    // No stepLocks, no finalNfRoot: must be exactly the lock that is landed today.
+    // No stepLocks: the single-note lock.
     assert.deepEqual(
       poolLockP2sh32({ slotKernels: SLOTS }),
       poolLockP2sh32({ slotKernels: SLOTS, stepLocks: [] }),
@@ -311,10 +316,6 @@ describe("envelope A: the same step kernels in a standard 100 KB transaction", (
     const outs = sourceOutputsFor(built, built.stepLocks);
     assert.equal(tx.inputs.length, outs.length, "input count must line up");
     assert.ok(built.tx.txBytes <= 100_000, `A must stay standard-size (${built.tx.txBytes})`);
-    const rawHex = Buffer.from(built.tx.raw).toString("hex");
-    for (const sp of built.stepSpends) {
-      assert.equal(rawHex.includes(Buffer.from(sp.note.rho).toString("hex")), false);
-    }
     const maxUnlock = Math.max(...tx.inputs.map((i) => i.unlockingBytecode.length));
     assert.ok(maxUnlock <= 10_000, `batch A unlock ${maxUnlock}`);
     assert.equal(verdict(tx, outs, built.env.standard), true, "a batched standard transaction must verify");

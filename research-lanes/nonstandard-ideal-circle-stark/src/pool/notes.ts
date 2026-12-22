@@ -1,4 +1,5 @@
-import { concatBytes, ZERO32 } from "./bytes.ts";
+import { secp256k1, validateSecp256k1PrivateKey } from "@bitauth/libauth";
+import { concatBytes, eq32, sha256, ZERO32 } from "./bytes.ts";
 import { commitAmount } from "../amounts/hash-commit.ts";
 import {
   defaultInternalHash,
@@ -23,10 +24,31 @@ export type Note = {
   ownerSecret: Uint8Array;
 };
 
-/** Leaf hides the amount: H(hashCommit(v, rho) || rho || owner). */
+/** Compressed public key of the note owner. The secret itself never goes on chain. */
+export function ownerPublicKey(ownerSecret: Uint8Array): Uint8Array {
+  const pk = secp256k1.derivePublicKeyCompressed(ownerSecret);
+  if (typeof pk === "string") throw new Error(`owner secret: ${pk}`);
+  return pk;
+}
+
+/** The 32 bytes a leaf and a nullifier commit to: SHA256(owner public key). Matches OP_SHA256. */
+export function ownerTag(ownerSecret: Uint8Array): Uint8Array {
+  return sha256(ownerPublicKey(ownerSecret));
+}
+
+/** Leaf hides the amount: H(hashCommit(v, rho) || rho || ownerTag). */
 export function commitNote(note: Note, hash: InternalHash = defaultInternalHash()): Uint8Array {
   const c = commitAmount(note.amountSats, note.rho, hash);
-  return hash.digest(concatBytes(c, note.rho, note.ownerSecret));
+  return hash.digest(concatBytes(c, note.rho, ownerTag(note.ownerSecret)));
+}
+
+export function validOwnerSecret(ownerSecret: Uint8Array): boolean {
+  return ownerSecret.length === 32 && validateSecp256k1PrivateKey(ownerSecret);
+}
+
+/** For verifiers: an unusable owner key in a proof is a mismatch, not an exception. */
+export function opensLeaf(leaf: Uint8Array, note: Note, hash: InternalHash = defaultInternalHash()): boolean {
+  return validOwnerSecret(note.ownerSecret) && eq32(leaf, commitNote(note, hash));
 }
 
 export function nullifierOf(
@@ -34,7 +56,7 @@ export function nullifierOf(
   poolInstanceId: Uint8Array,
   hash: InternalHash = defaultInternalHash(),
 ): Uint8Array {
-  return hash.digest(concatBytes(poolInstanceId, note.ownerSecret, note.rho));
+  return hash.digest(concatBytes(poolInstanceId, ownerTag(note.ownerSecret), note.rho));
 }
 
 /** Change notes must not reuse rho — same rho ⇒ same nullifier ⇒ second spend dies. */
@@ -85,6 +107,13 @@ export class IncrementalMerkle {
     return { index, path, root: this.root };
   }
 
+  /** Spend: overwrite the leaf with zeros so the same note cannot be walked again. */
+  clear(index: number): Uint8Array {
+    if (index < 0 || index >= this.leaves.length) throw new Error("no leaf to clear");
+    this.leaves[index] = new Uint8Array(ZERO32);
+    return this.root;
+  }
+
   authPath(index: number): Uint8Array[] {
     const path: Uint8Array[] = [];
     let i = index;
@@ -103,6 +132,21 @@ export class IncrementalMerkle {
     return path;
   }
 
+  static rootFrom(
+    leaf: Uint8Array,
+    index: number,
+    path: Uint8Array[],
+    hash: InternalHash = defaultInternalHash(),
+  ): Uint8Array {
+    let acc = leaf;
+    let i = index;
+    for (const sib of path) {
+      acc = i % 2 === 0 ? hash.digest(concatBytes(acc, sib)) : hash.digest(concatBytes(sib, acc));
+      i >>= 1;
+    }
+    return acc;
+  }
+
   static verify(
     leaf: Uint8Array,
     index: number,
@@ -110,12 +154,7 @@ export class IncrementalMerkle {
     root: Uint8Array,
     hash: InternalHash = defaultInternalHash(),
   ): boolean {
-    let acc = leaf;
-    let i = index;
-    for (const sib of path) {
-      acc = i % 2 === 0 ? hash.digest(concatBytes(acc, sib)) : hash.digest(concatBytes(sib, acc));
-      i >>= 1;
-    }
+    const acc = IncrementalMerkle.rootFrom(leaf, index, path, hash);
     return acc.length === root.length && acc.every((b, k) => b === root[k]);
   }
 }
@@ -142,4 +181,12 @@ export class NullifierSet {
     this.items.push(nullifier);
     return this.root;
   }
+}
+
+/** Matches OP_BIN2NUM on a 0x00-extended 32-byte push: little-endian, unsigned. */
+export function cmpUnsignedLe(a: Uint8Array, b: Uint8Array): number {
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    if (a[i]! !== b[i]!) return a[i]! < b[i]! ? -1 : 1;
+  }
+  return 0;
 }

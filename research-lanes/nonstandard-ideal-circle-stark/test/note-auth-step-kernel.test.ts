@@ -1,329 +1,205 @@
 /**
- * The note-auth STEP kernel: N notes walked on chain in ONE transaction.
- *
- * The audited kernel cannot do this. It reads both nullifier roots out of the
- * transaction at absolute index 0, so N copies would need N distinct values from
- * one output commitment — unsatisfiable for N > 1 (FRI10-BATCH-EXIT.md, verified
- * five ways). That is the whole reason envelope B walks exactly one note today.
- *
- * The step kernel bakes the two roots into the redeem instead, so step j and step
- * k are different programs at different addresses with nothing to collide over.
- * These tests are the evidence that the difference is real: the same 3-note batch
- * that the audited kernel rejects outright is accepted here.
- *
- * The audited kernel is NOT touched. `compileNoteAuthKernel()` must stay
- * byte-identical, and there is a test below that says so.
+ * The step kernel on the 2026 VM: N notes of a batch exit in one transaction.
+ * Each step opens its note, checks the owner's signature and its own payout, and
+ * moves one window of the nullifier and note roots. Each negative changes one
+ * thing in an accepted transaction.
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createVirtualMachineBch2026 } from "@bitauth/libauth";
 import {
+  cmpUnsignedLe,
   compileNoteAuthStepKernel,
   compileNoteAuthStepLockP2sh32,
   noteAuthStepUnlocking,
   stepPlan,
-  stepRoots,
-  cmpUnsignedLe,
+  type StepSpec,
 } from "../src/chain/note-auth-step-kernel.ts";
-import {
-  compileNoteAuthKernel,
-  compileNoteAuthLockP2sh32,
-  noteAuthKernelUnlocking,
-} from "../src/chain/note-auth-kernel.ts";
+import { signNoteInput } from "../src/chain/note-sign.ts";
 import { encodePublicPaa1, emptyState } from "../src/pool/state.ts";
-import { applyDeposit, applyBatchExit } from "../src/pool/transition.ts";
+import { applyBatchExit, applyDeposit, type PoolMachine } from "../src/pool/transition.ts";
 import { IncrementalMerkle, NullifierSet, type Note } from "../src/pool/notes.ts";
 
 const rnd32 = () => crypto.getRandomValues(new Uint8Array(32));
-const PAYOUT = Uint8Array.of(0x76, 0xa9, 0x14, ...new Uint8Array(20), 0x88, 0xac);
 const CARRIER = Uint8Array.of(0x75, 0x51);
 const CATEGORY = new Uint8Array(32).fill(0x11);
-const push = (d: Uint8Array) => Uint8Array.of(d.length, ...d);
+const payoutLock = (i: number) => Uint8Array.of(0x76, 0xa9, 0x14, ...new Uint8Array(20).fill(i), 0x88, 0xac);
 
-function batchOf(n: number) {
-  let m: {
-    state: ReturnType<typeof emptyState>;
-    notes: IncrementalMerkle;
-    nullifiers: NullifierSet;
-  } = { state: emptyState(rnd32()), notes: new IncrementalMerkle(), nullifiers: new NullifierSet() };
+function batchOf(n: number, keep = 1) {
+  let machine: PoolMachine = { state: emptyState(rnd32()), notes: new IncrementalMerkle(), nullifiers: new NullifierSet() };
   const held: Array<{ note: Note; index: number }> = [];
-  for (let i = 0; i < n; i += 1) {
+  for (let i = 0; i < n + keep; i += 1) {
     const note: Note = { amountSats: 5_000n * BigInt(i + 1), rho: rnd32(), ownerSecret: rnd32() };
-    const d = applyDeposit(m, note);
-    m = d.machine;
+    const d = applyDeposit(machine, note);
+    machine = d.machine;
     held.push({ note, index: d.index });
   }
   const b = applyBatchExit(
-    m,
-    held.map((h) => ({
-      note: h.note,
-      index: h.index,
-      withdrawSats: h.note.amountSats,
-      payoutLocking: PAYOUT,
-    })),
+    machine,
+    held.slice(0, n).map((h, i) => ({ ...h, withdrawSats: h.note.amountSats, payoutLocking: payoutLock(i) })),
   );
-  const roots = stepRoots(
-    b.statement.oldState.nullifierRoot,
-    b.spent.map((s) => s.nullifier),
-  );
-  return { ...b, roots };
-}
-
-/** One transaction carrying `steps` step kernels against a single carrier NFT. */
-function runSteps(
-  b: ReturnType<typeof batchOf>,
-  steps: Array<{ noteAt: number; rIn: Uint8Array; rOut: Uint8Array; prevNf?: Uint8Array }>,
-): string {
-  const vm = createVirtualMachineBch2026(true);
-  const outState = {
-    ...b.statement.newState,
-    // last step's rOut - the sorted plan may differ from deposit order
-    nullifierRoot: steps.length ? steps[steps.length - 1]!.rOut : b.roots[0]!,
-  };
-  const r = vm.verify({
-    sourceOutputs: [
-      {
-        lockingBytecode: CARRIER,
-        valueSatoshis: 100_000n,
-        token: {
-          amount: 0n,
-          category: CATEGORY,
-          nft: {
-            capability: "mutable" as const,
-            commitment: encodePublicPaa1(b.statement.oldState),
-          },
-        },
-      },
-      ...steps.map((s) => ({
-        lockingBytecode: compileNoteAuthStepLockP2sh32(s.rIn, s.rOut, s.prevNf ?? new Uint8Array(32)),
-        valueSatoshis: 1000n,
-      })),
-    ],
-    transaction: {
-      version: 2,
-      locktime: 0,
-      inputs: [
-        {
-          outpointTransactionHash: new Uint8Array(32).fill(0x11),
-          outpointIndex: 0,
-          sequenceNumber: 0xffffffff,
-          unlockingBytecode: push(new Uint8Array(4)),
-        },
-        ...steps.map((s, k) => {
-          const sp = b.spent[s.noteAt]!;
-          return {
-            outpointTransactionHash: new Uint8Array(32).fill(0xa0 + k),
-            outpointIndex: 0,
-            sequenceNumber: 0xffffffff,
-            unlockingBytecode: noteAuthStepUnlocking({
-              note: sp.note,
-              index: sp.index,
-              path: sp.path,
-              rIn: s.rIn,
-              rOut: s.rOut,
-              prevNf: s.prevNf,
-              poolInstanceId: b.statement.oldState.poolInstanceId,
-            }),
-          };
-        }),
-      ],
-      outputs: [
-        {
-          lockingBytecode: CARRIER,
-          valueSatoshis: 100_000n,
-          token: {
-            amount: 0n,
-            category: CATEGORY,
-            nft: { capability: "mutable" as const, commitment: encodePublicPaa1(outState) },
-          },
-        },
-      ],
-    },
-  });
-  return r === true ? "ok" : String(r).replace(/\s+/g, " ").slice(0, 110);
-}
-
-/** The planner sorts by nullifier and threads prevNf - the on-chain contract. */
-function honestSteps(b: ReturnType<typeof batchOf>) {
+  const { oldState, newState } = b.statement;
   const plan = stepPlan({
-    oldNfRoot: b.statement.oldState.nullifierRoot,
-    poolInstanceId: b.statement.oldState.poolInstanceId,
-    spends: b.spent.map((s) => ({ note: s.note, index: s.index, path: s.path })),
+    oldNfRoot: oldState.nullifierRoot,
+    oldNoteRoot: oldState.noteRoot,
+    poolInstanceId: oldState.poolInstanceId,
+    spends: b.spent,
   });
-  return plan.spends.map((p) => ({
-    noteAt: b.spent.findIndex((s) => s.index === p.index),
-    rIn: p.rIn,
-    rOut: p.rOut,
-    prevNf: p.prevNf,
-  }));
+  return { b, plan, oldState, newState };
 }
 
-describe("note-auth step kernel — N notes in one transaction", () => {
-  it("the step chain closes on the state's new nullifier root", () => {
-    const b = batchOf(4);
-    assert.equal(b.roots.length, 5);
-    assert.deepEqual(
-      b.roots[4],
-      b.statement.newState.nullifierRoot,
-      "stepRoots must land exactly on the new root",
-    );
+type Batch = ReturnType<typeof batchOf>;
+
+/** One transaction: a carrier with the pool's NFT, then the step inputs. */
+function build(batch: Batch, opts: { steps?: StepSpec[]; locks?: StepSpec[]; payouts?: bigint[]; newState?: typeof batch.newState; signer?: Uint8Array } = {}) {
+  const steps = opts.steps ?? batch.plan.spends;
+  const locks = opts.locks ?? steps;
+  const payouts = opts.payouts ?? batch.b.payouts.map((p) => p.sats);
+  const nft = (state: typeof batch.oldState) => ({
+    amount: 0n,
+    category: CATEGORY,
+    nft: { capability: "mutable" as const, commitment: encodePublicPaa1(state) },
+  });
+  const sourceOutputs: Array<{ lockingBytecode: Uint8Array; valueSatoshis: bigint; token?: unknown }> = [
+    { lockingBytecode: CARRIER, valueSatoshis: 1_000_000n, token: nft(batch.oldState) },
+    ...locks.map((s) => ({ lockingBytecode: compileNoteAuthStepLockP2sh32(s), valueSatoshis: 1000n })),
+  ];
+  const input = (tag: number, unlockingBytecode: Uint8Array) => ({
+    outpointTransactionHash: new Uint8Array(32).fill(tag),
+    outpointIndex: 0,
+    sequenceNumber: 0xffffffff,
+    unlockingBytecode,
+  });
+  const transaction = {
+    version: 2,
+    locktime: 0,
+    inputs: [input(0x11, Uint8Array.of(4, 0, 0, 0, 0)), ...steps.map((s, k) => input(0xa0 + k, noteAuthStepUnlocking(s)))],
+    outputs: [
+      { lockingBytecode: CARRIER, valueSatoshis: 2_000n, token: nft(opts.newState ?? batch.newState) },
+      ...payouts.map((valueSatoshis, i) => ({ lockingBytecode: payoutLock(i), valueSatoshis })),
+    ],
+  };
+  steps.forEach((s, k) =>
+    signNoteInput({
+      transaction,
+      inputIndex: 1 + k,
+      valueSatoshis: 1000n,
+      redeem: compileNoteAuthStepKernel(s),
+      ownerSecret: opts.signer ?? s.note.ownerSecret,
+    }),
+  );
+  return { sourceOutputs, transaction };
+}
+
+function verdict(tx: ReturnType<typeof build>): string {
+  const r = createVirtualMachineBch2026(true).verify(tx as never);
+  return r === true ? "ok" : String(r);
+}
+const accepts = (tx: ReturnType<typeof build>) => assert.equal(verdict(tx), "ok");
+/** Rejected by a step's script, not by a malformed transaction. */
+const rejects = (tx: ReturnType<typeof build>, why: string) =>
+  assert.match(verdict(tx), /input index [1-9]/, why);
+
+describe("note-auth step kernel: N notes in one transaction", () => {
+  it("the plan runs from the pool's old roots to its new ones", () => {
+    const { plan, oldState, newState } = batchOf(4);
+    assert.deepEqual([plan.roots[0], plan.noteRoots[0]], [oldState.nullifierRoot, oldState.noteRoot]);
+    assert.deepEqual([plan.roots[4], plan.noteRoots[4]], [newState.nullifierRoot, newState.noteRoot]);
+    assert.deepEqual(plan.spends.map((s) => s.first), [true, false, false, false]);
+    assert.deepEqual(plan.spends.map((s) => s.last), [false, false, false, true]);
   });
 
-  it("one step verifies", () => {
-    const b = batchOf(3);
-    assert.equal(runSteps(b, [honestSteps(b)[0]!]), "ok");
+  it("accepts batches of 1, 3 and 8", () => {
+    for (const n of [1, 3, 8]) accepts(build(batchOf(n)));
   });
 
-  it("THREE steps verify in ONE transaction — what the audited kernel cannot do", () => {
-    const b = batchOf(3);
-    assert.equal(runSteps(b, honestSteps(b)), "ok");
+  it("rejects a signature by any key but the owner's", () => {
+    rejects(build(batchOf(2), { signer: rnd32() }), "signer");
   });
 
-  it("and eight do too, so this is not a two-or-three special case", () => {
-    const b = batchOf(8);
-    assert.equal(runSteps(b, honestSteps(b)), "ok");
+  it("rejects payouts changed or reordered after signing", () => {
+    const tx = build(batchOf(2));
+    tx.transaction.outputs[1] = { ...tx.transaction.outputs[1]!, lockingBytecode: payoutLock(0x77) };
+    rejects(tx, "payout lock");
   });
 
-  it("a step fed the wrong note is rejected", () => {
-    const b = batchOf(3);
-    const bad = [{ noteAt: 1, rIn: b.roots[0]!, rOut: b.roots[1]! }];
-    assert.notEqual(runSteps(b, bad), "ok", "note 1 must not satisfy step 0's roots");
+  it("rejects a payout one sat away from its note, even when the sum still matches", () => {
+    const batch = batchOf(2);
+    const [a, b] = batch.b.payouts.map((p) => p.sats) as [bigint, bigint];
+    for (const d of [-1n, 1n]) {
+      rejects(build(batch, { payouts: [a + d, b] }), `payout ${d}`);
+      rejects(build(batch, { payouts: [a + d, b - d] }), `moved ${d}`);
+    }
   });
 
-  it("permuting which note goes in which step is rejected", () => {
-    const b = batchOf(3);
-    const h = honestSteps(b);
-    // Swap the ACTUAL note assignments, not literal 0 and 1. honestSteps sorts by
-    // nullifier, which is random per run, so hardcoding the indices restored the
-    // honest assignment whenever the sort had already swapped these two - the test
-    // then failed for the right reason (the tx really did verify). CI caught it.
-    assert.notEqual(h[0]!.noteAt, h[1]!.noteAt, "distinct notes, or the swap is a no-op");
-    const swapped = [
-      { ...h[0]!, noteAt: h[1]!.noteAt },
-      { ...h[1]!, noteAt: h[0]!.noteAt },
-      h[2]!,
-    ];
-    assert.notEqual(runSteps(b, swapped), "ok", "order is bound by the baked roots");
+  it("rejects a step fed another note, or the notes swapped between steps", () => {
+    const batch = batchOf(3);
+    const [s0, s1, s2] = batch.plan.spends as [StepSpec, StepSpec, StepSpec];
+    const put = (w: StepSpec, from: StepSpec): StepSpec => ({ ...w, note: from.note, index: from.index, path: from.path });
+    rejects(build(batch, { steps: [put(s0, s1), s1, s2] }), "one note twice");
+    rejects(build(batch, { steps: [put(s0, s1), put(s1, s0), s2] }), "swapped");
   });
 
-  it("a forged intermediate root is rejected", () => {
-    const b = batchOf(3);
-    const h = honestSteps(b);
-    const forged = [h[0]!, { ...h[1]!, rOut: rnd32() }, h[2]!];
-    assert.notEqual(runSteps(b, forged), "ok");
-  });
-
-  it("each (rIn, rOut) is its own address, so steps are not interchangeable", () => {
-    const a = rnd32();
-    const c = rnd32();
-    const d = rnd32();
-    assert.notDeepEqual(
-      compileNoteAuthStepLockP2sh32(a, c),
-      compileNoteAuthStepLockP2sh32(a, d),
-      "a different rOut must give a different lock",
-    );
-    assert.notDeepEqual(
-      compileNoteAuthStepLockP2sh32(a, c),
-      compileNoteAuthStepLockP2sh32(c, a),
-      "swapping the roots must give a different lock",
-    );
-    assert.equal(compileNoteAuthStepLockP2sh32(a, c).length, 35, "P2SH32 lock is 35 B");
-  });
-
-  it("rejects wrong-width roots rather than baking a short push", () => {
-    assert.throws(() => compileNoteAuthStepKernel(new Uint8Array(31), rnd32()), /rIn must be 32/);
-    assert.throws(() => compileNoteAuthStepKernel(rnd32(), new Uint8Array(33)), /rOut must be 32/);
-  });
-
-  it("the step kernel is smaller than the audited one, and fits many per tx", () => {
-    const b = batchOf(1);
-    const sp = b.spent[0]!;
-    const stepU = noteAuthStepUnlocking({
-      note: sp.note,
-      index: sp.index,
-      path: sp.path,
-      rIn: b.roots[0]!,
-      rOut: b.roots[1]!,
-      poolInstanceId: b.statement.oldState.poolInstanceId,
-    });
-    const auditedU = noteAuthKernelUnlocking({
-      note: sp.note,
-      spentIndex: sp.index,
-      spentPath: sp.path,
-      createdIndex: 0,
-      createdPath: [],
-    });
-    // No deposit branch and no change branch, so the redeem is much shorter.
-    assert.ok(
-      compileNoteAuthStepKernel(b.roots[0]!, b.roots[1]!).length <
-        compileNoteAuthKernel().length,
-      "step redeem must be smaller than the audited redeem",
-    );
-    assert.ok(stepU.length < auditedU.length, "and so must its unlocking");
-    // Each step is its OWN input, so the 2026 per-input 10 KB cap never binds.
-    assert.ok(stepU.length < 10_000, `step unlocking ${stepU.length} must fit one input`);
-  });
-
-  it("NON-BATCHED: a single note still works, and is the same code path", () => {
-    const b = batchOf(1);
-    const steps = honestSteps(b);
-    assert.equal(steps.length, 1, "one note, one step");
-    assert.deepEqual(steps[0]!.prevNf, new Uint8Array(32), "step 0 compares against ZERO32");
-    assert.equal(runSteps(b, steps), "ok", "the N=1 case must verify like any other");
-  });
-
-  it("DUPLICATE: the same note spent twice is unsatisfiable on chain", () => {
-    // Before the ordering guard this was ACCEPTED by the VM: one note folded
-    // twice gives a valid root chain, and no single kernel can see the other.
-    const b = batchOf(2);
-    const nf0 = b.spent[0]!.nullifier;
-    const r1 = stepRoots(b.statement.oldState.nullifierRoot, [nf0, nf0]);
-    const dup = [
-      { noteAt: 0, rIn: r1[0]!, rOut: r1[1]!, prevNf: new Uint8Array(32) },
-      { noteAt: 0, rIn: r1[1]!, rOut: r1[2]!, prevNf: nf0 },
-    ];
-    assert.notEqual(runSteps(b, dup), "ok", "nf > prevNf is false for equals");
-  });
-
-  it("the planner refuses to build a duplicate plan at all", () => {
-    const b = batchOf(2);
-    const one = { note: b.spent[0]!.note, index: b.spent[0]!.index, path: b.spent[0]!.path };
+  it("a duplicate note is refused by the planner and by the order check in script", () => {
+    const batch = batchOf(2);
+    const one = batch.b.spent[0]!;
     assert.throws(
       () =>
         stepPlan({
-          oldNfRoot: b.statement.oldState.nullifierRoot,
-          poolInstanceId: b.statement.oldState.poolInstanceId,
+          oldNfRoot: batch.oldState.nullifierRoot,
+          oldNoteRoot: batch.oldState.noteRoot,
+          poolInstanceId: batch.oldState.poolInstanceId,
           spends: [one, one],
         }),
       /duplicate note/,
     );
+    const s1 = batch.plan.spends[1]!;
+    const own = { ...s1, prevNf: batch.b.spent[1]!.nullifier };
+    rejects(build(batch, { steps: [batch.plan.spends[0]!, own] }), "nf must exceed the previous one");
   });
 
-  it("out-of-order steps are rejected — order is the guard", () => {
-    const b = batchOf(3);
-    const steps = honestSteps(b);
-    // keep the roots, but give step 1 a prevNf that is larger than its own nf
-    const bad = steps.map((s, i) => (i === 1 ? { ...s, prevNf: steps[2]!.prevNf } : s));
-    if (cmpUnsignedLe(bad[1]!.prevNf!, steps[1]!.prevNf!) === 0) return; // degenerate
-    assert.notEqual(runSteps(b, bad), "ok");
+  it("rejects a pool commitment the steps do not start from or land on", () => {
+    const batch = batchOf(2);
+    for (const k of ["nullifierRoot", "noteRoot"] as const) {
+      rejects(build(batch, { newState: { ...batch.newState, [k]: rnd32() } }), `new ${k}`);
+      rejects(build({ ...batch, oldState: { ...batch.oldState, [k]: rnd32() } }), `old ${k}`);
+    }
+    rejects(build(batch, { newState: { ...batch.newState, noteRoot: batch.oldState.noteRoot } }), "leaves not removed");
+  });
+
+  it("rejects a path that is not 16 levels", () => {
+    const batch = batchOf(1);
+    const s = batch.plan.spends[0]!;
+    rejects(build(batch, { steps: [{ ...s, path: s.path.slice(0, 15) }] }), "15 levels");
+    rejects(build(batch, { steps: [{ ...s, path: [...s.path, rnd32()] }] }), "17 levels");
+  });
+
+  it("every field of a window changes the lock", () => {
+    const s = batchOf(2).plan.spends[0]!;
+    const base = Buffer.from(compileNoteAuthStepLockP2sh32(s)).toString("hex");
+    const changes: Array<Partial<StepSpec>> = [
+      { rIn: rnd32() },
+      { rOut: rnd32() },
+      { prevNf: rnd32() },
+      { noteIn: rnd32() },
+      { noteOut: rnd32() },
+      { poolInstanceId: rnd32() },
+      { payoutIndex: s.payoutIndex + 1 },
+      { first: !s.first },
+      { last: !s.last },
+    ];
+    const locks = changes.map((c) => Buffer.from(compileNoteAuthStepLockP2sh32({ ...s, ...c })).toString("hex"));
+    assert.equal(new Set([base, ...locks]).size, changes.length + 1);
+    assert.throws(() => compileNoteAuthStepKernel({ ...s, rIn: new Uint8Array(31) }), /rIn must be 32/);
   });
 
   it("the sort matches the VM's unsigned little-endian comparison", () => {
-    const lo = new Uint8Array(32); lo[31] = 0x10;
-    const hi = new Uint8Array(32); hi[31] = 0xfe; // high bit set: signed would flip this
-    assert.equal(cmpUnsignedLe(lo, hi), -1, "0xfe must sort ABOVE 0x10, not below");
+    const lo = new Uint8Array(32);
+    lo[31] = 0x10;
+    const hi = new Uint8Array(32);
+    hi[31] = 0xfe; // a signed read would put this below 0x10
+    assert.equal(cmpUnsignedLe(lo, hi), -1);
     assert.equal(cmpUnsignedLe(hi, lo), 1);
     assert.equal(cmpUnsignedLe(lo, lo), 0);
-  });
-
-  it("the audited kernel is untouched by any of this", () => {
-    // If this ever fails, a landed transaction just changed address.
-    assert.ok(compileNoteAuthKernel().length > 35, "audited redeem is a real program");
-    assert.equal(compileNoteAuthLockP2sh32().length, 35);
-    assert.notDeepEqual(
-      compileNoteAuthLockP2sh32(),
-      compileNoteAuthStepLockP2sh32(new Uint8Array(32), new Uint8Array(32)),
-      "the two kernels must be distinct programs",
-    );
   });
 });

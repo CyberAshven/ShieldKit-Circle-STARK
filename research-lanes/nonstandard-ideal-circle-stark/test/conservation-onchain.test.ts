@@ -24,14 +24,16 @@ function mix() {
   return { note, d, w, raw };
 }
 
-describe("on-chain seq / reserve-zero without publishing the spent note", () => {
+describe("on-chain seq / reserve-zero without publishing the owner secret", () => {
   it("honest successor accepts; seq-not-plus-one and nonzero public reserve reject", () => {
-    const { w, raw } = mix();
+    const { note, w, raw } = mix();
     const honest = evaluatePoolSuccessorVm({
       oldState: w.statement.oldState,
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      note,
+      change: w.created?.note,
     });
     assert.equal(honest.accepted, true, honest.error ?? "honest");
     const badSeq = {
@@ -43,6 +45,8 @@ describe("on-chain seq / reserve-zero without publishing the spent note", () => 
       newState: badSeq,
       proof: raw,
       statement: w.statement,
+      note,
+      change: w.created?.note,
     });
     assert.equal(seqFail.accepted, false, "seq must increase by 1");
     const reserved = encodeState({ ...w.statement.newState, reserveSats: 99n });
@@ -51,12 +55,14 @@ describe("on-chain seq / reserve-zero without publishing the spent note", () => 
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       outputCommitment: reserved,
     });
     assert.equal(resFail.accepted, false, "nonzero PAA1 reserve must fail");
   });
 
-  it("successor hex does not contain spent rho or owner", () => {
+  it("successor hex does not contain the owner secret", () => {
     const { note, w, raw } = mix();
     const measured = compileCovenantSuccessor({
       wallet: createLabWallet(),
@@ -71,10 +77,11 @@ describe("on-chain seq / reserve-zero without publishing the spent note", () => 
       newState: w.statement.newState,
       proof: raw,
       statement: w.statement,
+      note,
+      change: w.created?.note,
       lockKind: "p2sh32",
     });
     const hex = Buffer.from(measured.raw).toString("hex");
-    assert.equal(hex.includes(Buffer.from(note.rho).toString("hex")), false);
     assert.equal(hex.includes(Buffer.from(note.ownerSecret).toString("hex")), false);
     const pub = encodePublicPaa1(w.statement.newState);
     assert.deepEqual(pub.subarray(16, 24), new Uint8Array(8), "public PAA1 reserve bytes stay zero");

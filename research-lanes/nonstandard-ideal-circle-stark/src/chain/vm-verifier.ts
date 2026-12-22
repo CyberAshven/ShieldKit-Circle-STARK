@@ -3,6 +3,7 @@
  * Standard P2S lock is 201 bytes — this kernel is a P2SH32 redeem
  * (OP_SHA256 + OP_BEGIN/OP_UNTIL). A digest / OP_RETURN is not Verify.
  */
+import { signNoteInput } from "./note-sign.ts";
 import { createTestAuthenticationProgramBch, createVirtualMachineBch2026 } from "@bitauth/libauth";
 import { add, encodeLe, mul } from "../backends/circle/m31.ts";
 import { decodeFriProof, verifyFri, type FriProof } from "../backends/circle/fri.ts";
@@ -39,8 +40,8 @@ import { compileGrindLockP2sh32, grindKernelUnlocking } from "./grind-kernel.ts"
 import { compileAlgebraicCLockP2sh32, algebraicCKernelUnlocking } from "./algebraic-c-kernel.ts";
 import {
   compileNoteAuthLockP2sh32,
-  includeNoteAuth,
   noteAuthBindHash,
+  compileNoteAuthKernel,
   noteAuthKernelUnlocking,
   noteAuthPublicOpens,
   noteAuthUnlockingFromProof,
@@ -50,6 +51,12 @@ import {
   compileBooleanityLocks,
   occupancyBoolUnlockings,
 } from "./booleanity-kernel.ts";
+import {
+  compileNoteAuthStepKernel,
+  compileNoteAuthStepLockP2sh32,
+  noteAuthStepUnlocking,
+  type StepSpec,
+} from "./note-auth-step-kernel.ts";
 import type { Note } from "../pool/notes.ts";
 import { uniqueTableAndIndex, compactPath, encodeLayerUnlocking, actualLayer } from "./merkle-multiproof.ts";
 import { encodeSteps, parentIndexOf } from "./vm-steps.ts";
@@ -273,13 +280,21 @@ export function firstFriQueryUnlocking(proof: Uint8Array | FriProof): Uint8Array
 }
 
 /** Full pool successor: five-point + FRI-kernel input, no OP_RETURN digest. */
-export function buildPoolSuccessorTx(args: {
+/** Every pool spend opens its note, or one note per step kernel for a batch. */
+export type NoteOpening =
+  | { note: Note; change?: Note; stepSpends?: undefined }
+  | { note?: undefined; change?: undefined; stepSpends: readonly StepSpec[] };
+
+export type SuccessorArgs = {
   oldState: AnyAmountState;
   newState: AnyAmountState;
   proof: Uint8Array;
+  statement: PoolStatement;
+} & NoteOpening;
+
+export function buildPoolSuccessorTx(args: SuccessorArgs & {
   category?: Uint8Array;
   kernelUnlockings?: Uint8Array[];
-  statement?: PoolStatement;
   airPacked?: Uint8Array;
   /** Override fold-kernel pair shards (default queryPairShard of the proof). */
   foldPairShards?: Uint8Array[];
@@ -292,9 +307,6 @@ export function buildPoolSuccessorTx(args: {
   slotKernels?: number;
   /** false = consensus/nonstandard (tx may exceed 100 KB). Default: standard iff slotKernels is the 100 KB count. */
   standard?: boolean;
-  /** Opened note for the B note-auth kernel. */
-  note?: Note;
-  change?: Note;
   /** Envelope B SHA-in-C kernels. Default on for consensus (standard === false). */
   booleanity?: boolean;
 }): {
@@ -313,20 +325,21 @@ export function buildPoolSuccessorTx(args: {
   poolLock: Uint8Array;
   standard: boolean;
 } {
+  const steps = args.stepSpends ?? [];
+  const stepLocks = steps.map(compileNoteAuthStepLockP2sh32);
   const slotKernels = args.slotKernels ?? SLOT_KERNEL_COUNT;
   const standard = args.standard ?? slotKernels <= SLOT_KERNEL_COUNT;
   const occupancyA = standard && slotKernels > SLOT_KERNEL_COUNT;
   const wantBool = args.booleanity ?? !standard;
-  const poolLock = poolLockP2sh32({ slotKernels, booleanity: wantBool, omitNoteAuth: occupancyA });
+  if (steps.length > 0 && wantBool) throw new Error("this harness runs step kernels without booleanity only");
+  const poolLock = poolLockP2sh32({ slotKernels, booleanity: wantBool, stepLocks });
   const category = args.category ?? new Uint8Array(32).fill(0x11);
   const poolValue = utxoValueFor(args.oldState);
   const newValue = args.outputValueSats ?? utxoValueFor(args.newState);
   const net = newValue - poolValue;
   const payoutLock = args.payoutLockingBytecode ?? LAB_PAYOUT_LOCKING;
   const wantPayout =
-    Boolean(args.statement) &&
-    args.statement!.publicAmountSats < 0n &&
-    !isZero32(args.statement!.payoutLockingDigest);
+    args.statement.publicAmountSats < 0n && !isZero32(args.statement.payoutLockingDigest);
   const payoutValue = args.payoutValueSats ?? (net < 0n ? -net : 0n);
   const funderNeed = net > 0n ? net : 0n;
   const funderLock = Uint8Array.of(0x51);
@@ -334,7 +347,7 @@ export function buildPoolSuccessorTx(args: {
   const decodedEarly = decodeFriProof(args.proof);
   const packedEarly =
     args.airPacked ??
-    (args.statement ? encodeAirPacked(args.statement, decodedEarly) : undefined);
+    encodeAirPacked(args.statement, decodedEarly);
   const cqzLock = compileCqzLockP2sh32();
   const airOnly =
     packedEarly instanceof Uint8Array && packedEarly.length >= AIR_PACKED_SIZE
@@ -377,8 +390,8 @@ export function buildPoolSuccessorTx(args: {
     boolN > 0
       ? occupancyBoolUnlockings({
           note: args.note!,
-          statement: args.statement!,
-          packed: airOnly ?? encodeAirPacked(args.statement!, decodedEarly),
+          statement: args.statement,
+          packed: airOnly ?? encodeAirPacked(args.statement, decodedEarly),
         })
       : [];
   const sourceOutputs = [
@@ -395,9 +408,7 @@ export function buildPoolSuccessorTx(args: {
     { lockingBytecode: cqzLock, valueSatoshis: 1000n },
     { lockingBytecode: compileGrindLockP2sh32(), valueSatoshis: 1000n },
     { lockingBytecode: compileAlgebraicCLockP2sh32(), valueSatoshis: 1000n },
-    ...(includeNoteAuth(slotKernels, false, occupancyA)
-      ? [{ lockingBytecode: compileNoteAuthLockP2sh32(), valueSatoshis: 1000n }]
-      : []),
+    ...(args.note ? [{ lockingBytecode: compileNoteAuthLockP2sh32(boolN > 0), valueSatoshis: 1000n }] : []),
     ...foldLocks.map((lockingBytecode) => ({ lockingBytecode, valueSatoshis: 1000n })),
     ...slotUnlocks.map((_, i) => ({
       lockingBytecode: compileSlotsLockP2sh32(
@@ -410,11 +421,12 @@ export function buildPoolSuccessorTx(args: {
       lockingBytecode,
       valueSatoshis: 1000n,
     })),
+    ...stepLocks.map((lockingBytecode) => ({ lockingBytecode, valueSatoshis: 1000n })),
     ...(funderNeed > 0n ? [{ lockingBytecode: funderLock, valueSatoshis: funderNeed }] : []),
   ];
   const decoded = decodeFriProof(args.proof);
   const prefix = args.airPacked
-    ?? (args.statement ? encodeAirPacked(args.statement, decoded) : decoded.layerRoots);
+    ?? encodeAirPacked(args.statement, decoded);
   const carrier =
     prefix instanceof Uint8Array && prefix.length >= AIR_PACKED_SIZE
       ? prefix.length === AIR_PACKED_SIZE
@@ -424,7 +436,7 @@ export function buildPoolSuccessorTx(args: {
   const poolUnlock = p2sh32Unlocking(undefined, carrier, {
     slotKernels,
     booleanity: wantBool,
-    omitNoteAuth: occupancyA,
+    stepLocks,
   });
   const transaction = {
     version: 2,
@@ -463,22 +475,19 @@ export function buildPoolSuccessorTx(args: {
         sequenceNumber: 0xffffffff,
         unlockingBytecode: algebraicCKernelUnlocking(),
       },
-      ...(includeNoteAuth(slotKernels, false, occupancyA)
+      ...(args.note
         ? [
             {
               outpointTransactionHash: new Uint8Array(32).fill(0xa3),
               outpointIndex: 0,
               sequenceNumber: 0xffffffff,
-              unlockingBytecode: (() => {
-                if (!args.note) throw new Error("B note-auth kernel needs the opened note");
-                if (!args.statement) throw new Error("B note-auth kernel needs the statement");
-                return noteAuthUnlockingFromProof({
-                  note: args.note,
-                  change: args.change,
-                  proof: args.proof,
-                  statement: args.statement,
-                });
-              })(),
+              unlockingBytecode: noteAuthUnlockingFromProof({
+                shaBit: boolN > 0,
+                note: args.note,
+                change: args.change,
+                proof: args.proof,
+                statement: args.statement,
+              }),
             },
           ]
         : []),
@@ -499,6 +508,12 @@ export function buildPoolSuccessorTx(args: {
         outpointIndex: 0,
         sequenceNumber: 0xffffffff,
         unlockingBytecode: unlocking,
+      })),
+      ...steps.map((step, i) => ({
+        outpointTransactionHash: dummyPrevout(0xf0, i),
+        outpointIndex: 0,
+        sequenceNumber: 0xffffffff,
+        unlockingBytecode: noteAuthStepUnlocking(step),
       })),
       ...(funderNeed > 0n
         ? [
@@ -534,6 +549,25 @@ export function buildPoolSuccessorTx(args: {
           : []),
     ],
   };
+  const noteInput0 = 1 + shards.length + 3;
+  if (args.note) {
+    signNoteInput({
+      transaction,
+      inputIndex: noteInput0,
+      valueSatoshis: 1000n,
+      redeem: compileNoteAuthKernel(boolN > 0),
+      ownerSecret: args.note.ownerSecret,
+    });
+  }
+  steps.forEach((step, i) =>
+    signNoteInput({
+      transaction,
+      inputIndex: noteInput0 + foldN + slotN + i,
+      valueSatoshis: 1000n,
+      redeem: compileNoteAuthStepKernel(step),
+      ownerSecret: step.note.ownerSecret,
+    }),
+  );
   return { transaction, sourceOutputs, poolLock, standard };
 }
 
@@ -615,7 +649,7 @@ export function evaluatePoolSuccessorVm(
 }
 
 /** Isolated note-auth kernel against a pool NFT pair. No FRI kernels. */
-export function evaluateNoteAuthKernel(args: {
+export function buildNoteAuthTx(args: {
   oldState: AnyAmountState;
   newState: AnyAmountState;
   action: 1n | 2n;
@@ -625,8 +659,9 @@ export function evaluateNoteAuthKernel(args: {
   createdIndex: number;
   createdPath: Uint8Array[];
   change?: Note;
-}): VmEval {
-  const vm = createVirtualMachineBch2026(true);
+  /** Sign with this key instead of the note owner's. */
+  signer?: Uint8Array;
+}) {
   const carrierLock = Uint8Array.of(0x75, 0x51);
   const category = new Uint8Array(32).fill(0x11);
   const packed = new Uint8Array(AIR_PACKED_SIZE);
@@ -646,11 +681,10 @@ export function evaluateNoteAuthKernel(args: {
     action,
     opens,
   });
-  const value = 100_000n;
   const sourceOutputs = [
     {
       lockingBytecode: carrierLock,
-      valueSatoshis: value,
+      valueSatoshis: utxoValueFor(args.oldState),
       token: {
         amount: 0n,
         category,
@@ -679,7 +713,7 @@ export function evaluateNoteAuthKernel(args: {
     outputs: [
       {
         lockingBytecode: carrierLock,
-        valueSatoshis: value,
+        valueSatoshis: utxoValueFor(args.newState),
         token: {
           amount: 0n,
           category,
@@ -688,11 +722,35 @@ export function evaluateNoteAuthKernel(args: {
       },
     ],
   };
-  const result = vm.verify({ sourceOutputs, transaction });
+  // A withdraw has to pay someone; a deposit has to be funded.
+  const net = utxoValueFor(args.newState) - utxoValueFor(args.oldState);
+  if (net < 0n) transaction.outputs.push({ lockingBytecode: LAB_PAYOUT_LOCKING, valueSatoshis: -net } as never);
+  if (net > 0n) {
+    sourceOutputs.push({ lockingBytecode: Uint8Array.of(0x51), valueSatoshis: net });
+    transaction.inputs.push({
+      outpointTransactionHash: new Uint8Array(32).fill(0xd0),
+      outpointIndex: 0,
+      sequenceNumber: 0xffffffff,
+      unlockingBytecode: new Uint8Array(),
+    });
+  }
+  signNoteInput({
+    transaction,
+    inputIndex: 1,
+    valueSatoshis: 1000n,
+    redeem: compileNoteAuthKernel(),
+    ownerSecret: args.signer ?? args.note.ownerSecret,
+  });
+  return { sourceOutputs, transaction };
+}
+
+export function evaluateNoteAuthKernel(args: Parameters<typeof buildNoteAuthTx>[0]): VmEval {
+  const { sourceOutputs, transaction } = buildNoteAuthTx(args);
+  const result = createVirtualMachineBch2026(true).verify({ sourceOutputs, transaction });
   return {
     accepted: result === true,
     error: result === true ? null : String(result),
-    unlockingBytes: unlocking.length,
+    unlockingBytes: transaction.inputs[1]!.unlockingBytecode.length,
     lockingBytes: compileNoteAuthLockP2sh32().length,
   };
 }
@@ -781,19 +839,18 @@ export function evaluateMissingProofPool(oldState: AnyAmountState): VmEval {
   };
 }
 
-/**
- * Lab bar = 2026 lock AND JS verifyFri. A does not walk notes/nullifiers.
- * B adds a note-auth kernel; batch-exit extra notes still stay in verifyFri.
- */
+/** Lab bar = 2026 lock AND JS verifyFri. */
 export function evaluateOnChainVerify(
   statement: PoolStatement,
   proof: Uint8Array,
+  opening: NoteOpening,
 ): { accepted: boolean; pool: VmEval; stark: ReturnType<typeof verifyFri> } {
   const pool = evaluatePoolSuccessorVm({
     oldState: statement.oldState,
     newState: statement.newState,
     proof,
     statement,
+    ...opening,
   });
   const stark = verifyFri(statement, decodeFriProof(proof));
   return { accepted: pool.accepted && stark.ok, pool, stark };
@@ -883,12 +940,7 @@ export function evaluateFalseRoot(proof: FriProof | Uint8Array): VmEval {
 }
 
 /** Honest PAA1 walk + dummy 8-leaf kernel openings against this statement's roots. */
-export function evaluateDummyKernels(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement?: PoolStatement;
-}): VmEval {
+export function evaluateDummyKernels(args: SuccessorArgs): VmEval {
   return evaluatePoolSuccessorVm({
     ...args,
     kernelUnlockings: dummyFriShardUnlockings(),
@@ -896,12 +948,7 @@ export function evaluateDummyKernels(args: {
 }
 
 /** Honest Merkle kernels; nTable[0] flipped so slot-0 Q·Z ≠ nTable (Newton T is not the interpolant). */
-export function evaluateCookedNTable(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateCookedNTable(args: SuccessorArgs): VmEval {
   const honest = encodeAirPacked(args.statement, args.proof);
   const cooked = new Uint8Array(honest);
   cooked[AIR_OFF_NTABLE] ^= 1;
@@ -913,12 +960,7 @@ export function evaluateCookedNTable(args: {
 }
 
 /** Honest kernels; seq cell 23 flipped so PAA1 bind fails. */
-export function evaluateCookedT(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateCookedT(args: SuccessorArgs): VmEval {
   const honest = encodeAirPacked(args.statement, args.proof);
   const cooked = new Uint8Array(honest);
   cooked[AIR_OFF_CELLS + 23 * 4] ^= 1;
@@ -930,12 +972,7 @@ export function evaluateCookedT(args: {
 }
 
 /** Honest slot 0; a later off-trace slot has q'·Z cooked into nTable. */
-export function evaluateCookedLaterSlot(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateCookedLaterSlot(args: SuccessorArgs): VmEval {
   const cooked = new Uint8Array(encodeAirPacked(args.statement, args.proof));
   for (let s = 1; s < FRI_QUERIES; s += 1) {
     const i = (cooked[AIR_OFF_IDX + s * 2]! << 8) | cooked[AIR_OFF_IDX + s * 2 + 1]!;
@@ -957,12 +994,7 @@ export function evaluateCookedLaterSlot(args: {
  * 8-leaf dummy openings (short Merkle path) with qTable planted so membership
  * would pass. Must fail the FRI_N path-depth gate (issue #2: synthetic tree).
  */
-export function evaluateDummyShortPath(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateDummyShortPath(args: SuccessorArgs): VmEval {
   const honest = encodeAirPacked(args.statement, args.proof);
   const dummy = dummyFriOpenings(8);
   const packed = new Uint8Array(honest);
@@ -981,13 +1013,7 @@ export function evaluateDummyShortPath(args: {
  * Honest openings of proof A against packed AIR of a different statement.
  * Independent fixtures must not assemble into one accept (issue #2).
  */
-export function evaluateCrossPacked(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-  otherPacked: Uint8Array;
-}): VmEval {
+export function evaluateCrossPacked(args: SuccessorArgs & { otherPacked: Uint8Array }): VmEval {
   return evaluatePoolSuccessorVm({
     ...args,
     airPacked: args.otherPacked,
@@ -998,12 +1024,7 @@ export function evaluateCrossPacked(args: {
  * Dummy 8-leaf openings with only layerIndex 17–22 (no actual layer 0),
  * dummy roots, honest T, qTable[0]=nTable[0]=N/Z at FS(dummy roots).
  */
-export function evaluateDummyNoL0(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateDummyNoL0(args: SuccessorArgs): VmEval {
   const honest = encodeAirPacked(args.statement, args.proof);
   const dummy = dummyFriOpenings(8);
   const packed = new Uint8Array(honest);
@@ -1029,12 +1050,7 @@ export function evaluateDummyNoL0(args: {
  * qTable[0]=nTable[0]=N/Z at FS(dummy roots). A kernel that skips the Q bind
  * on 16+ would accept this.
  */
-export function evaluateDummyUnbound(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateDummyUnbound(args: SuccessorArgs): VmEval {
   const honest = encodeAirPacked(args.statement, args.proof);
   const dummy = dummyFriOpenings(8);
   const packed = new Uint8Array(honest);
@@ -1059,12 +1075,7 @@ export function evaluateDummyUnbound(args: {
  * Dummy 8-leaf openings + dummy layerRoots, honest T / qTable = N/Z.
  * Skeptic dummy-consistent spend: Merkle walks the dummy tree; C=QZ sees honest Q.
  */
-export function evaluateDummyConsistent(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateDummyConsistent(args: SuccessorArgs): VmEval {
   const honest = encodeAirPacked(args.statement, args.proof);
   const dummy = dummyFriOpenings(8);
   const packed = new Uint8Array(honest);
@@ -1077,12 +1088,7 @@ export function evaluateDummyConsistent(args: {
 }
 
 /** Dummy 8-leaf kernels AND dummy layerRoots/qTable in the pool unlocking. */
-export function evaluateSwappedDummyKernels(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
-}): VmEval {
+export function evaluateSwappedDummyKernels(args: SuccessorArgs): VmEval {
   const dummy = dummyFriOpenings(8);
   const honest = encodeAirPacked(args.statement, args.proof);
   const swapped = new Uint8Array(honest);
@@ -1154,16 +1160,10 @@ export function evaluateFoldKernelOnly(args: {
 }
 
 /** Packed FS index flipped so foldPair uses the wrong domain point. */
-export function evaluateWrongFoldIndex(args: {
-  oldState: AnyAmountState;
-  newState: AnyAmountState;
-  proof: Uint8Array;
-  statement: PoolStatement;
+export function evaluateWrongFoldIndex(args: SuccessorArgs & {
   queryIndex?: number;
   slotKernels?: number;
   standard?: boolean;
-  note?: Note;
-  change?: Note;
 }): VmEval {
   const packed = encodeAirPacked(args.statement, args.proof);
   const q = args.queryIndex ?? 0;
