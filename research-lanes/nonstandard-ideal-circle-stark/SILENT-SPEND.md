@@ -210,7 +210,14 @@ Script verifier kernels (BCH 2026 CashVM, all checks run in Script):
 - `src/silent/pool-covenant.ts`, `nf-kernel.ts`, `spend-tx.ts`: pool covenant, sparse nullifier kernel, and
   transaction assembly (prep -> PAA1 genesis with 330 kernel UTXOs -> spend).
 
-Not yet tested in this document section: Chipnet landing evidence is appended below once broadcast.
+## Chipnet landing (2026-12-22/23)
+
+- Prep tx: `7648e2c31463bcb5945490f376bef3f687991b42a4cc74f331abb9d1855c2a2b` (185 B, 400 sats fee).
+- Genesis pool NFT tx: `7ff4e30c403d0dcca832d2f19f7b531c22381c866101f2d6f51d2bd6991a1113` (14,914 B, 15,914 sats fee; pool value 4,000 sats; 330 kernel UTXOs; change 91,779 sats). Token category = prep txid.
+- Silent-spend tx: `097fc353eb29f79b1bf9bfbda9c3cf89145349850d30119d0d8d65df8cfe0a53`, **829,559 B**, 331 inputs, 2 outputs, fee 839,559 sats (1.012 sat/B). Max unlocking 9,725 B (weight group-0 kernel), max redeem 3,770 B (QDC), pool unlocking 3,846 B / redeem 2,522 B. Accepted by the Knuth Chipnet JSON-RPC node (`sendrawtransaction`).
+- Proof: `SLNT0001`, 116,932 B; Python-independent JS oracle `verifySilentProof` passed; local BCH 2026 VM accepted all 331 inputs with total operation cost 404,971,526 and max per-input density 0.9950 (group-0 weight/V kernel).
+- Seed: `293d20ef2fc7804801580a37706744f6da730afffe020de5e6475b169ea665f3` (derived from the genesis outpoint, commitments, value change and two outputs; checked by both Script and `computeSpendSeed`).
+- Public statement: old noteRoot `147503f567e7d3b4197cad529a80152458b5520feccdd4978abf5f3f7c9c031e`, nf `b222feb5e8f13d80c9620b0c216591946ad0f350bb04f998429412ca34e431a1`, new leaves cm1/cm2 from the witness, withdrawal 1,000 sats to the lab P2PKH; successor noteRoot appends cm1 and cm2 at indices 1 and 2 and nullifierRoot inserts nf into the depth-128 sparse tree. No sk/rho/amount/owner preimages appear on chain.
 
 Script plan: the static fixed root is a lock constant; a query kernel opens trace/fixed/
 quotient rows and three FRI cosets, recomputes F(d_q), checks folds and final polynomial.
