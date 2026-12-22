@@ -17,6 +17,8 @@ import {
   QUOTIENT_ROW_BYTES,
 } from "../src/silent/merkle.ts";
 import { buildColumnDomain } from "../src/silent/quotient.ts";
+import { ldeColumn } from "../src/silent/fastfield.ts";
+import { silentFixedTableLaurent } from "../src/silent/deep.ts";
 import { SILENT_T } from "../src/silent/sha-trace.ts";
 import { fixtureTrace } from "./silent-fixture.ts";
 
@@ -32,14 +34,14 @@ test("silent merkle: path verify and tamper rejection", () => {
 });
 
 test("silent commit: row encodings preserve limbs", () => {
-  const cols = Array.from({ length: 118 }, (_, c) => Float64Array.of(c + 1, c + 2));
+  const cols = Array.from({ length: 161 }, (_, c) => Float64Array.of(c + 1, c + 2));
   const m = Array.from({ length: 4 }, (_, l) => Float64Array.of(100 + l, 200 + l));
   const row = encodeTraceRow(cols, m, 1);
   assert.equal(row.length, TRACE_ROW_BYTES);
   assert.equal(readU32Le(row, 0), 2);
   assert.equal(readU32Le(row, 117 * 4), 119);
-  assert.equal(readU32Le(row, 118 * 4), 200);
-  assert.equal(readU32Le(row, 121 * 4), 203);
+  assert.equal(readU32Le(row, 161 * 4), 200);
+  assert.equal(readU32Le(row, 164 * 4), 203);
 
   const qt = Array.from({ length: 4 }, (_, e) =>
     Array.from({ length: 4 }, (_, l) => Float64Array.of(e * 10 + l, e * 10 + l + 100)),
@@ -81,14 +83,17 @@ test("silent commit: trace and quotient Merkle commitments at N=4T", () => {
   const N = 4 * SILENT_T;
   const { trace } = fixtureTrace();
   const domain = buildColumnDomain(trace.rows, N);
+  const fixedLC = silentFixedTableLaurent(trace.public);
+  const fixedL = fixedLC.map((lc) => ldeColumn(lc, N));
+  const allL = [...domain.L, ...fixedL];
   const rng = makeM31Rng(123);
   const M = makeMCommit(N, rng);
   assert.equal(M.lde.length, 4);
   assert.equal(M.lde[0]!.length, N);
-  const tree = buildTraceCommitment(domain.L, M);
+  const tree = buildTraceCommitment(allL, M);
   assert.equal(tree.depth, Math.log2(N));
   const idx = 1234;
-  const row = encodeTraceRow(domain.L, M.lde, idx);
+  const row = encodeTraceRow(allL, M.lde, idx);
   assert.equal(SilentMerkle.verifyRow(row, idx, tree.path(idx), tree.root), true);
 
   // Quotient commit with synthetic chunks (dominant cost is LDE per chunk).

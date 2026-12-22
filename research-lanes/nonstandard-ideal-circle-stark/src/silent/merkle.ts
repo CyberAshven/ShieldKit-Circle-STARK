@@ -85,8 +85,9 @@ export function readU32Le(bytes: Uint8Array, offset: number): number {
   ) >>> 0;
 }
 
-/** 118 trace columns + 4 limbs of M = 122 uint32 LE = 488 bytes. */
-export const TRACE_ROW_BYTES = 122 * 4;
+/** 118 trace columns + 43 fixed tables + 4 limbs of M = 165 uint32 LE = 660 bytes. */
+export const TRACE_COMMIT_COLUMNS = 161;
+export const TRACE_ROW_BYTES = (TRACE_COMMIT_COLUMNS + 4) * 4;
 /** 4 quotient K elements = 16 uint32 LE = 64 bytes. */
 export const QUOTIENT_ROW_BYTES = 16 * 4;
 
@@ -96,9 +97,9 @@ export function encodeTraceRow(
   at: number,
   out = new Uint8Array(TRACE_ROW_BYTES),
 ): Uint8Array {
-  if (columns.length !== 118 || m.length !== 4) throw new Error("encodeTraceRow widths");
+  if (columns.length !== TRACE_COMMIT_COLUMNS || m.length !== 4) throw new Error("encodeTraceRow widths");
   let o = 0;
-  for (let c = 0; c < 118; c += 1) {
+  for (let c = 0; c < TRACE_COMMIT_COLUMNS; c += 1) {
     writeU32Le(out, o, columns[c]![at]!);
     o += 4;
   }

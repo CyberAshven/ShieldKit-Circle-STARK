@@ -21,15 +21,15 @@ import {
 import { kElToK4, k4ToKEl } from "./deep.ts";
 import {
   buildClaimGroups,
-  evalTablesAtZ,
   evaluateConstraintsAtPoint,
+  SILENT_TRACE_COMMIT_COLUMNS,
   quotientValueAtZ,
   silentAlphaPowers,
   silentClaimSpecs,
   zTAt,
 } from "./deep.ts";
 import { decodeK4, domainPointK4, finalPolyEval, foldCoset, verifyFriCoset, FRI_FINAL_SIZE, FRI_LAYER_SIZES, FRI_QUERIES, GRIND_BITS } from "./fri.ts";
-import { readU32Le, SilentMerkle } from "./merkle.ts";
+import { readU32Le, SilentMerkle, TRACE_ROW_BYTES } from "./merkle.ts";
 import { SILENT_T } from "./sha-trace.ts";
 import {
   deriveAlpha,
@@ -115,9 +115,8 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
       if (v === undefined) throw new Error(`missing claim ${col}@${offset}`);
       return v;
     };
-    const selectors = evalTablesAtZ(z, pub);
     const alphaPows = silentAlphaPowers(k4ToKEl(alpha4), 180);
-    const point = evaluateConstraintsAtPoint(claimLookup, { alphaPows, selectors, pub });
+    const point = evaluateConstraintsAtPoint(claimLookup, { alphaPows, pub });
     const Cz = point.value;
     const Qz = quotientValueAtZ(z, proof.qtSamples);
     if (!k4Eq(Cz, k4Mul(zTAt(z), Qz))) return fail("AIR identity at z");
@@ -156,7 +155,7 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
       const q = qp.index;
       if (q !== indices[qi]) return fail(`query ${qi} index mismatch`);
       if (q < 0 || q >= N) return fail(`query ${qi} range`);
-      if (qp.traceRow.length !== 488) return fail(`query ${qi} trace row length`);
+      if (qp.traceRow.length !== TRACE_ROW_BYTES) return fail(`query ${qi} trace row length`);
       if (qp.quotientRow.length !== 64) return fail(`query ${qi} quotient row length`);
       if (!SilentMerkle.verifyRow(qp.traceRow, q, qp.tracePath, proof.traceRoot)) {
         return fail(`query ${qi} trace merkle`);
@@ -165,13 +164,13 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
         return fail(`query ${qi} quotient merkle`);
       }
       // Decode rows.
-      const cols = new Array<number>(118);
-      for (let c = 0; c < 118; c += 1) cols[c] = readU32Le(qp.traceRow, 4 * c);
+      const cols = new Array<number>(SILENT_TRACE_COMMIT_COLUMNS);
+      for (let c = 0; c < SILENT_TRACE_COMMIT_COLUMNS; c += 1) cols[c] = readU32Le(qp.traceRow, 4 * c);
       const mAt = [
-        readU32Le(qp.traceRow, 4 * 118),
-        readU32Le(qp.traceRow, 4 * 119),
-        readU32Le(qp.traceRow, 4 * 120),
-        readU32Le(qp.traceRow, 4 * 121),
+        readU32Le(qp.traceRow, 4 * SILENT_TRACE_COMMIT_COLUMNS),
+        readU32Le(qp.traceRow, 4 * (SILENT_TRACE_COMMIT_COLUMNS + 1)),
+        readU32Le(qp.traceRow, 4 * (SILENT_TRACE_COMMIT_COLUMNS + 2)),
+        readU32Le(qp.traceRow, 4 * (SILENT_TRACE_COMMIT_COLUMNS + 3)),
       ] as K4;
       const qtAt: K4[] = [];
       for (let e = 0; e < 4; e += 1) qtAt.push(decodeK4(qp.quotientRow, 16 * e));

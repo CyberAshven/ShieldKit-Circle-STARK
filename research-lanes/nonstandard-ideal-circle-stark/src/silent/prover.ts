@@ -10,6 +10,7 @@ import {
   k4Add,
   k4Eq,
   k4FromLimbs,
+  ldeColumn,
   k4Inv,
   k4Mul,
   k4Pow,
@@ -30,8 +31,8 @@ import { buildColumnDomain, evaluateQuotient, splitQuotientChunks } from "./quot
 import { SILENT_T } from "./sha-trace.ts";
 import {
   evaluateConstraintsAtPoint,
-  evalTablesAtZ,
   makeTraceClaimSampler,
+  silentFixedTableLaurent,
   quotientValueAtZ,
   silentAlphaPowers,
   silentClaimSpecs,
@@ -95,8 +96,12 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
 
   // Commit 1: trace columns + M.
   const domain = buildColumnDomain(trace.rows, N);
+  const fixedLC = silentFixedTableLaurent(pub);
+  const fixedL = fixedLC.map((lc) => ldeColumn(lc, N));
+  const allLC = [...domain.LC, ...fixedLC];
+  const allL = [...domain.L, ...fixedL];
   const mCommit = makeMCommit(N, mRng);
-  const traceTree = buildTraceCommitment(domain.L, mCommit);
+  const traceTree = buildTraceCommitment(allL, mCommit);
   const traceRoot = traceTree.root;
 
   // alpha and commit 2.
@@ -112,7 +117,7 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
   // z, samples.
   const z = deriveZ(seed, traceRoot, quotientRoot);
   const specs = silentClaimSpecs();
-  const sampler = makeTraceClaimSampler(domain.LC, z);
+  const sampler = makeTraceClaimSampler(allLC, z);
   const claims: K4[] = [];
   const claimMap = new Map<string, K4>();
   for (const sp of specs) {
@@ -125,14 +130,13 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
   const qtSamples = blinded.q.map((qi) => evalQtAt(qi, z, zInvHalf));
 
   // AIR identity at z: C(z) = Z_T(z) Q(z).
-  const selectors = evalTablesAtZ(z, pub);
   const alphaPows = silentAlphaPowers(alpha, 180);
   const claimLookup = (col: number, offset: number): K4 => {
     const v = claimMap.get(`${offset}:${col}`);
     if (v === undefined) throw new Error(`missing claim ${col}@${offset}`);
     return v;
   };
-  const pointCheck = evaluateConstraintsAtPoint(claimLookup, { alphaPows, selectors, pub });
+  const pointCheck = evaluateConstraintsAtPoint(claimLookup, { alphaPows, pub });
   const Cz = pointCheck.value;
   const Qz = quotientValueAtZ(z, qtSamples);
   if (!k4Eq(Cz, k4Mul(zTAt(z), Qz))) throw new Error("silent prover: AIR identity failed at z");
@@ -143,7 +147,7 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
 
   // DEEP F on the LDE domain.
   const F = deepFOnDomain({
-    columnsLde: domain.L,
+    columnsLde: allL,
     mLde: mCommit.lde,
     qtLde,
     claimSampler: claimLookup,
@@ -183,7 +187,7 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
   const indices = deriveQueryIndices(seed, traceRoot, quotientRoot, claimsBytes, friRoots, finalCoeffs, nonce, N);
 
   const queries: SilentQueryProof[] = indices.map((q) => {
-    const traceRow = encodeTraceRow(domain.L, mCommit.lde, q);
+    const traceRow = encodeTraceRow(allL, mCommit.lde, q);
     const tracePath = traceTree.path(q);
     const quotientRow = encodeQuotientRow(qtLde, q);
     const quotientPath = quotientTree.path(q);

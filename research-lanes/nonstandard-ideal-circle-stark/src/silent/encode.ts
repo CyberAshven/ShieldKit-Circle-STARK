@@ -5,6 +5,7 @@
  */
 import { concatBytes, readU32BE, writeU32BE } from "../pool/bytes.ts";
 import { decodeK4, encodeK4, FRI_LAYER_SIZES, FRI_QUERIES, FRI_FINAL_SIZE } from "./fri.ts";
+import { TRACE_ROW_BYTES } from "./merkle.ts";
 import type { K4 } from "./fastfield.ts";
 import { SILENT_CLAIM_COUNT } from "./deep.ts";
 import type { SilentCosetOpening, SilentProof, SilentQueryProof } from "./proof.ts";
@@ -15,7 +16,7 @@ const QUOT_PATH_DEPTH = Math.log2(FRI_LAYER_SIZES[0]);
 const COSET_PATH_DEPTHS = [Math.log2(FRI_LAYER_SIZES[0]) - 3, Math.log2(FRI_LAYER_SIZES[1]) - 3, Math.log2(FRI_LAYER_SIZES[2]) - 3];
 const QUERY_BYTES =
   4 +
-  488 +
+  TRACE_ROW_BYTES +
   TRACE_PATH_DEPTH * 32 +
   64 +
   QUOT_PATH_DEPTH * 32 +
@@ -44,7 +45,7 @@ export function encodeSilentProof(p: SilentProof): Uint8Array {
     ...p.qtSamples.map(encodeK4),
   ];
   for (const q of p.queries) {
-    if (q.traceRow.length !== 488 || q.quotientRow.length !== 64) throw new Error("encodeSilentProof row width");
+    if (q.traceRow.length !== TRACE_ROW_BYTES || q.quotientRow.length !== 64) throw new Error("encodeSilentProof row width");
     if (q.tracePath.length !== TRACE_PATH_DEPTH || q.quotientPath.length !== QUOT_PATH_DEPTH) {
       throw new Error("encodeSilentProof path depth");
     }
@@ -87,7 +88,7 @@ export function decodeSilentProof(bytes: Uint8Array): SilentProof {
   for (let i = 0; i < FRI_QUERIES; i += 1) {
     const index = readU32BE(bytes, o);
     o += 4;
-    const traceRow = take(488);
+    const traceRow = take(TRACE_ROW_BYTES);
     const tracePath: Uint8Array[] = [];
     for (let d = 0; d < TRACE_PATH_DEPTH; d += 1) tracePath.push(take(32));
     const quotientRow = take(64);
