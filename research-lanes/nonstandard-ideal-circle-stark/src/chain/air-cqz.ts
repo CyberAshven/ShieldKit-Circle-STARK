@@ -384,8 +384,8 @@ export function recookNewtonFromPacked(
   const interp = interpolateCircle(
     smallDomain,
     // Cells 32..55 are the raw 96-byte hash-leaf blob, not field cells; they are
-    // not part of Newton T. Reduce any remaining raw 4-byte word modulo M31.
-    cells.map((v, i) => (i >= HASH_CELL_COMMIT && i < HASH_CELL_END ? 0n : add(v % M31, maskC))),
+    // not part of Newton T. Every other packed cell must already be a valid M31 word.
+    cells.map((v, i) => (i >= HASH_CELL_COMMIT && i < HASH_CELL_END ? 0n : add(v, maskC))),
   );
   out.set(encodeFeltBlob(padNewton(interp.even)), AIR_OFF_EVEN);
   out.set(encodeFeltBlob(padNewton(interp.odd)), AIR_OFF_ODD);
