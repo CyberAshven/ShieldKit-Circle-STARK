@@ -20,6 +20,7 @@ import {
 import { SILENT_T } from "../src/silent/sha-trace.ts";
 import { proveSilent } from "../src/silent/prover.ts";
 import { verifySilentProof } from "../src/silent/verifier.ts";
+import { decodeSilentProof, encodeSilentProof, SILENT_PROOF_BYTES } from "../src/silent/encode.ts";
 
 test("silent deep: point AIR identity and F degree at M=4T", () => {
   const T = SILENT_T;
@@ -94,6 +95,10 @@ test(
     const seed = new Uint8Array(32).fill(7);
     const proof = proveSilent(trace, { seed, mRng: makeM31Rng(12345), blindRng: makeM31Rng(67890) });
     assert.deepEqual(verifySilentProof(proof, trace.public, seed), { ok: true });
+    const wire = encodeSilentProof(proof);
+    assert.equal(wire.length, SILENT_PROOF_BYTES);
+    const decoded = decodeSilentProof(wire);
+    assert.deepEqual(verifySilentProof(decoded, trace.public, seed), { ok: true });
     // Mutations.
     const badClaim = proof.claims.slice();
     badClaim[0] = k4Add(badClaim[0]!, [1, 0, 0, 0]);

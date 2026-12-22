@@ -159,6 +159,8 @@ Implemented and locally tested:
   FRI folds, bit-reversed FRI trees, 20-bit grind, 27 queries, final 8-coeff check). Honest full
   proof verifies (~90-105 s prove, ~0.2 s verify) and claim/qt/final/nonce/query/root mutations
   reject.
+- `src/silent/encode.ts`: fixed wire format "SLNT0001", **94,560 bytes** (94.6 KB) total
+  (header 6,972 B + 27 queries x 3,244 B). Round-trips and the decoded full proof verifies.
 
-Not yet implemented: byte encoding of the proof/transcript for the lock, Script verifier kernels
-(packed K arithmetic, AIR/DEEP check, FRI folds), pool covenant/transaction, and Chipnet landing.
+Not yet implemented: Script verifier kernels (packed K arithmetic, AIR/DEEP check, FRI folds,
+transcript/SHA checks, proof sharding), pool covenant/transaction, and Chipnet landing.
