@@ -13,6 +13,8 @@ FRI_VERSION 12 repairs the soundness gap in the earlier fold. Fold pair is now s
 
 This family: **B = M31** (circle, Merkle, qTable, layer-0 pairs, inverses, AIR cells). **F_fri = QM31** (7 λ, post-fold layers 1–6, final). **H = SHA-256**. qTable / layer-0 are 4-byte. Live note-auth unlocking is silent. Occupancy FRI mixes amountCommit booleanity Q (FRI_N LDE). Leftover `(q−R)·Z` equals packed booleanity C, not occupancy-zero. Three post-fold kernels EQUALVERIFY that C against `Σ α^c T(T−1)` at the 36 occupancy queries (12 per input; α from `hashBitRoot`). Miner EQUALVERIFYs 32 bit-AIR path-walks of `A[0:4]‖L[0:4]‖N[0:4]‖T` (T from fold shards) against leftover `hashBitRoot`; grind carries the full sibling paths; leftover stays pair-bind. Note-auth walks membership and nullifier. Round-gates stay JS `assertHashTraceConstraints`. Thirty-six extra 576-column hash-AIR inputs remain a measured option.
 
+See [SOUNDNESS.md](SOUNDNESS.md) for the Stwo-compatible accounting and SHA-256 statement. Summary: effective rate 1/8, `36 * 3 + 20 = 128` query/grind bits, QM31 cap 124, conservative classical total 124 bits.
+
 ## Soundness worksheet
 
 | knob | value | status |
