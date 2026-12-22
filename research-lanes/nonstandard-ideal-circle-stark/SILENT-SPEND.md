@@ -137,13 +137,25 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
 
 ## 6. Transaction
 
-- Input 0: pool NFT, 128-byte commitment with noteRoot and nullifierRoot. Inputs 1..k: kernels, pinned by the
-  pool covenant and recreated as outputs 1..k, so a spend needs no wallet input.
-- Transcript starts from the digest of the pool outpoint, both commitments, the value change and every output.
-- Pool covenant: appends (cm1, cm2) to the note tree and inserts nf into a sparse Merkle tree (depth 128), both
-  in the clear with OP_SHA256.
+One consensus transaction (331 inputs, 2 outputs, < 1 MB). Input 0 is the pool NFT; inputs 1..330 carry the
+proof data, verifier kernels, and carriers. No wallet input is needed in the spend.
 
-## 7. Implementation status (branch `feat/silent-spend`)
+- Input 0 (pool covenant): 128-byte PAA1 commitment with sequence, depositCount, withdrawalCount, instance,
+  noteRoot and nullifierRoot. Unlocking carries cm1, cm2, nf and the two depth-19 note-tree sibling paths.
+  The covenant pins every kernel/carrier input lock (chunked hashes of UTXOBYTECODE), requires exactly 331
+  inputs and 2 outputs, checks input/output token identity, builds the expected new PAA1 commitment, verifies
+  the seed preimage and pub carrier, verifies note-tree appends (cm1 at index depositCount, cm2 at +1) with
+  two depth-19 walks, and enforces input0Value - output0Value = withdraw = output1Value with output1 paid to
+  the pinned P2SH/P2PKH payout lock.
+- Input 330 (NF kernel): verifies the depth-128 sparse nullifier-tree insert (old root = empty-leaf walk at
+  nf's little-endian leaf key; output-0's nullifierRoot = nf-leaf walk with the same path).
+- Seed digest preimage: "silent/seed" || pool outpoint txid (OP_OUTPOINTTXHASH order) || vout u32 LE ||
+  oldCommitment || newCommitment || valueChange u64 LE || for each output: value u64 LE || lockingBytecode ||
+  OP_OUTPUTTOKENCATEGORY bytes || tokenAmount u64 LE || tokenCommitment. The seed is its SHA-256, stored in
+  the pub carrier (input 1) and checked by the pool covenant.
+- Kernel inputs are consumed; fee comes from their UTXO values (one carrier carries the fee padding).
+
+## 7. Implementation status (branch `feat/silent-script-kernels`)
 
 Implemented and locally tested:
 - `src/silent/field.ts`: power-basis K = GF(p)[u]/(u^4-4u^2+5), inverses, encoding, circle embedding.
@@ -174,8 +186,31 @@ Implemented and locally tested:
   total (header 7,852 B + 27 queries x 4,040 B). Round-trips and the decoded full proof
   verifies.
 
-Not yet implemented: Script verifier kernels (packed K arithmetic, AIR/DEEP check, FRI folds,
-transcript/SHA checks, proof sharding), pool covenant/transaction, and Chipnet landing.
+Script verifier kernels (BCH 2026 CashVM, all checks run in Script):
+- `src/silent/script.ts`: packed QM31 math (`PACK16`, `KRED`, `KMUL`, `KADD`, `KSUB`, `KSCALE`, `KINV`),
+  fast DFT-8 FRI fold (`FOLD2`), CMPOW, Merkle helpers, `MERKLE_SINGLE`, `SUM_GROUP`, transcript `PACK4`.
+- `src/silent/layout.ts`: fixed 331-input layout: pool(0), pub(1), Data A header(2), 15 claim chunks(3..17),
+  qt chunk(18), header B(19), 13 weight/claims+V kernels(20..32), query index(33), 27 query record
+  carriers(34..60), 27 DEEP partial carriers(61..87), 27 x 8 query kernels(88..303), transcript grind
+  kernel(304), query-index kernels A..D(305..308), query counter carrier(309), AIR partials carrier(310),
+  17 AIR shard kernels(311..327), AIR final kernel(328), derived header-B binding kernel(329), NF kernel(330).
+- `src/silent/q1-kernel.ts`, `q2-kernel.ts`, `deep-partials.ts`: Q1 verifies the 3 row Merkle openings and
+  index binding; QG0 binds the first 88 group-0 claims; QDA/QDB/QDD/QDE/QDC recompute alpha-weighted DEEP
+  partial sums (M included in QDA) and bind the 216-byte partial carrier; Q2 verifies the three bit-reversed
+  FRI coset openings, DFT-8 folds, layer-0 F(d_q) opening and the final 8-coefficient Laurent polynomial.
+- `src/silent/transcript-kernel.ts` + `transcript.ts` (`deriveQueryCounters`): binds alpha, z, gamma, delta,
+  lambdas in header B, 20-bit grind, and the 27 unique-orbit query indices across four kernels sharing the
+  query-counter carrier.
+- `src/silent/air-expr.ts`, `air-script.ts`, `air-final.ts`, `air-shards.ts`, `air-partials.ts`: symbolic
+  transcription of the 180 canonical point constraints (DAG-optimized XOR3/Ch/Maj), split into 17 shards
+  with alpha-Horner partials and a final `C(z) = Z_T(z) Q(z)` kernel.
+- `src/silent/weight-kernel.ts`: the 13 weight carrier inputs verify gamma^k weights and V_j against the
+  claims (each carrier pushes its weight blob and canonical claims blob, bound to Data A chunk carriers).
+- `src/silent/derived-kernel.ts`: binds deltaPows, z_j and the canonical counts||descriptors hash.
+- `src/silent/pool-covenant.ts`, `nf-kernel.ts`, `spend-tx.ts`: pool covenant, sparse nullifier kernel, and
+  transaction assembly (prep -> PAA1 genesis with 330 kernel UTXOs -> spend).
+
+Not yet tested in this document section: Chipnet landing evidence is appended below once broadcast.
 
 Script plan: the static fixed root is a lock constant; a query kernel opens trace/fixed/
 quotient rows and three FRI cosets, recomputes F(d_q), checks folds and final polynomial.

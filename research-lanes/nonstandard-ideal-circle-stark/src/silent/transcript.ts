@@ -202,3 +202,33 @@ export function deriveQueryIndices(
   }
   return out;
 }
+
+/** Counter value that produced each accepted query index. */
+export function deriveQueryCounters(
+  seed: Uint8Array,
+  traceRoot: Uint8Array,
+  quotientRoot: Uint8Array,
+  claimsBytes: Uint8Array,
+  friRoots: Uint8Array[],
+  finalCoeffs: readonly K4[],
+  nonce: number,
+  N: number,
+  count = FRI_QUERIES,
+): number[] {
+  const qseed = querySeed(seed, traceRoot, quotientRoot, claimsBytes, friRoots, finalCoeffs, nonce);
+  const firstOrbit = N / 8;
+  const out: number[] = [];
+  const usedOrbit = new Set<number>();
+  let counter = 0;
+  while (out.length < count) {
+    const h = sha256(concatBytes(qseed, u32(counter)));
+    const used = counter;
+    counter += 1;
+    const q = readU32BE(h, 0) % N;
+    const orbit = q % firstOrbit;
+    if (usedOrbit.has(orbit)) continue;
+    usedOrbit.add(orbit);
+    out.push(used);
+  }
+  return out;
+}

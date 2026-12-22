@@ -9,6 +9,12 @@ import { buildSilentScriptData, SILENT_CLAIM_GROUPS_TOTAL } from "./script-data.
 import { buildClaimGroups } from "./deep.ts";
 import type { SilentProof } from "./proof.ts";
 import type { SilentPublic } from "./sha-trace.ts";
+import { computeDeepPartials } from "./deep-partials.ts";
+import { encodeK4List } from "./fri.ts";
+import { deriveQueryCounters } from "./transcript.ts";
+import { SILENT_N } from "./domain.ts";
+import { AIR_SHARD_CONSTRAINTS } from "./air-shards.ts";
+import { computeAirPartialValues, airPartialsBytes } from "./air-partials.ts";
 
 export const POOL_INPUT = 0;
 export const PUB_INPUT = 1;
@@ -18,7 +24,7 @@ export const DATA_A_CLAIM_CHUNKS = 15; // 14 x 32 claims + last 20 claims
 export const DATA_A_QT_INPUT = DATA_A_CLAIM_BASE + DATA_A_CLAIM_CHUNKS; // 18
 export const DATA_B_HEADER_INPUT = DATA_A_QT_INPUT + 1; // 19
 export const WEIGHT_BASE = DATA_B_HEADER_INPUT + 1; // 20
-export const WEIGHT_CHUNK_MAX = 8;
+export const WEIGHT_CHUNK_MAX = 177; // one carrier per claim group; group 0 is the widest
 
 export const GROUP_LENGTHS = [177, 72, 96, 68, 4, 4, 6, 2, 32, 2, 4, 3, 2] as const;
 export const GROUP_OFFSETS = (() => {
@@ -37,20 +43,49 @@ export const WEIGHT_CHUNKS: WeightChunk[] = (() => {
   let input = WEIGHT_BASE;
   for (let g = 0; g < GROUP_LENGTHS.length; g += 1) {
     const len = GROUP_LENGTHS[g]!;
-    for (let s = 0; s < len; s += WEIGHT_CHUNK_MAX) {
-      const count = Math.min(WEIGHT_CHUNK_MAX, len - s);
-      out.push({ input: input++, group: g, start: s, count, dataLen: count * 36 });
-    }
+    out.push({ input: input++, group: g, start: 0, count: len, dataLen: len * 36 });
   }
   return out;
 })();
 export const WEIGHT_CHUNK_COUNT = WEIGHT_CHUNKS.length;
 export const QUERY_INDEX_INPUT = WEIGHT_BASE + WEIGHT_CHUNK_COUNT;
-export const QUERY_Q1_BASE = QUERY_INDEX_INPUT + 1;
-export const QUERY_Q2_BASE = QUERY_Q1_BASE + 1;
-export const QUERY_PAIR_STRIDE = 2;
+export const QUERY_RECORD_BASE = QUERY_INDEX_INPUT + 1;
 export const QUERY_COUNT = 27;
+export const QUERY_RECORD_BYTES = 4040;
+export const QUERY_DEEP_BASE = QUERY_RECORD_BASE + QUERY_COUNT;
+export const QUERY_DEEP_BYTES = 216; // G0_lo, Fa, Fb, Fd, Fe, Fc as pack36
+export const QUERY_Q1_BASE = QUERY_DEEP_BASE + QUERY_COUNT;
+export const QUERY_QG0_BASE = QUERY_Q1_BASE + 1;
+export const QUERY_QDA_BASE = QUERY_Q1_BASE + 2;
+export const QUERY_QDB_BASE = QUERY_Q1_BASE + 3;
+export const QUERY_QDD_BASE = QUERY_Q1_BASE + 4;
+export const QUERY_QDE_BASE = QUERY_Q1_BASE + 5;
+export const QUERY_QDC_BASE = QUERY_Q1_BASE + 6;
+export const QUERY_Q2_BASE = QUERY_Q1_BASE + 7;
+export const QUERY_PAIR_STRIDE = 8;
 export const GLOBAL_KERNEL_BASE = QUERY_Q1_BASE + QUERY_COUNT * QUERY_PAIR_STRIDE;
+export const QUERY_KERNEL_INPUT = GLOBAL_KERNEL_BASE + 1;
+export const QUERY_KERNEL_B_INPUT = QUERY_KERNEL_INPUT + 1;
+export const QUERY_KERNEL_C_INPUT = QUERY_KERNEL_B_INPUT + 1;
+export const QUERY_KERNEL_D_INPUT = QUERY_KERNEL_C_INPUT + 1;
+export const QUERY_COUNTER_INPUT = QUERY_KERNEL_D_INPUT + 1;
+export { AIR_SHARD_CONSTRAINTS };
+
+export const AIR_PARTIALS_INPUT = QUERY_COUNTER_INPUT + 1;
+export const AIR_PARTIALS_BYTES = AIR_SHARD_CONSTRAINTS.length * 36;
+export const AIR_KERNEL_BASE = AIR_PARTIALS_INPUT + 1;
+export const AIR_FINAL_INPUT = AIR_KERNEL_BASE + AIR_SHARD_CONSTRAINTS.length;
+export const DERIVED_KERNEL_INPUT = AIR_FINAL_INPUT + 1;
+export const NF_PATH_INPUT = DERIVED_KERNEL_INPUT + 1;
+export const TOTAL_INPUTS = NF_PATH_INPUT + 1;
+export const QUERY_BIND_SPLIT = 9;
+export const QUERY_BIND_SPLIT_B = 16;
+export const QUERY_BIND_SPLIT_C = 22;
+export const GROUP0_SPLIT = 88; // first half of group 0 claims, bound as G0_lo
+export const DEEP_SPLIT_A = 1; // group 0 with M
+export const DEEP_SPLIT_B = 2; // group 1
+export const DEEP_SPLIT_D = 3; // group 2
+export const DEEP_SPLIT_E = 4; // group 3; QDC takes groups 4..12
 
 export const PUB_BYTES = 168; // seed32 root32 nf32 cm1_32 cm2_32 withdraw u64 BE
 export const PUB_SEED_OFF = 0;
@@ -116,6 +151,10 @@ export type SilentTxData = {
   weightChunkData: Uint8Array[];
   queryRecords: Uint8Array[];
   queryIndices: Uint8Array;
+  queryCounters: Uint8Array;
+  deepPartials: Uint8Array[];
+  airPartials: Uint8Array;
+  weightClaimsData: Uint8Array[];
 };
 
 /** Split the encoded proof header (without magic) into Data A carrier chunks. */
@@ -164,6 +203,7 @@ export function buildSilentTxData(proof: SilentProof, pub: SilentPublic, seed: U
   }
   const queryRecords: Uint8Array[] = [];
   const qi = new Uint8Array(QUERY_COUNT * 4);
+  const qc = new Uint8Array(QUERY_COUNT * 4);
   // Re-encode proofs per query straight from the wire format.
   const wire = data.dataA; // header only; use encodeSilentProof for full wire
   void wire;
@@ -181,6 +221,18 @@ export function buildSilentTxData(proof: SilentProof, pub: SilentPublic, seed: U
     queryRecords.push(rec);
     writeU32BEInto(qi, q * 4, proof.queries[q]!.index);
   }
+  const claimsBytes = encodeK4List([...proof.claims, ...proof.qtSamples]);
+  const counters = deriveQueryCounters(
+    seed,
+    proof.traceRoot,
+    proof.quotientRoot,
+    claimsBytes,
+    proof.friRoots,
+    proof.finalCoeffs,
+    proof.grindNonce,
+    SILENT_N,
+  );
+  for (let q = 0; q < QUERY_COUNT; q += 1) writeU32BEInto(qc, q * 4, counters[q]!);
   const pubBytes = new Uint8Array(PUB_BYTES);
   pubBytes.set(seed, PUB_SEED_OFF);
   pubBytes.set(pub.root, PUB_ROOT_OFF);
@@ -198,7 +250,27 @@ export function buildSilentTxData(proof: SilentProof, pub: SilentPublic, seed: U
     weightChunkData,
     queryRecords,
     queryIndices: qi,
+    queryCounters: qc,
+    deepPartials: computeDeepPartials(proof, pub, seed),
+    airPartials: airPartialsBytes(computeAirPartialValues(proof, pub, seed)),
+    weightClaimsData: buildWeightClaimsData(proof),
   };
+}
+
+function buildWeightClaimsData(proof: SilentProof): Uint8Array[] {
+  const claims = encodeK4List(proof.claims);
+  const qt = encodeK4List(proof.qtSamples);
+  const out: Uint8Array[] = [];
+  for (let g = 0; g < GROUP_LENGTHS.length; g += 1) {
+    const L = GROUP_LENGTHS[g]!;
+    if (g === 0) {
+      out.push(concatBytes(claims.slice(0, 173 * 16), qt));
+    } else {
+      const start = GROUP_OFFSETS[g]! - 4;
+      out.push(new Uint8Array(claims.slice(start * 16, (start + L) * 16)));
+    }
+  }
+  return out;
 }
 
 function writeU32BEInto(out: Uint8Array, off: number, v: number): void {
@@ -220,7 +292,7 @@ export function weightCarrierIndex(group: number, chunkInGroup: number): number 
   return WEIGHT_CHUNKS[idx]!.input;
 }
 
-export function queryInputs(qi: number): { q1: number; q2: number } {
+export function queryInputs(qi: number): { q1: number; qg0: number; qda: number; qdb: number; qdd: number; qde: number; qdc: number; q2: number; record: number; deep: number } {
   const q1 = QUERY_Q1_BASE + qi * QUERY_PAIR_STRIDE;
-  return { q1, q2: q1 + 1 };
+  return { q1, qg0: q1 + 1, qda: q1 + 2, qdb: q1 + 3, qdd: q1 + 4, qde: q1 + 5, qdc: q1 + 6, q2: q1 + 7, record: QUERY_RECORD_BASE + qi, deep: QUERY_DEEP_BASE + qi };
 }

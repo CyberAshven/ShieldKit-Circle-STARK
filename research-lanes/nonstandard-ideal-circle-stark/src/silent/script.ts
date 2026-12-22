@@ -607,7 +607,7 @@ OP_DROP OP_DROP
 }
 export const CMPOW_BODY = buildCmPowBody();
 
-export const GET_U32_BODY = `OP_SPLIT OP_NIP <4> OP_SPLIT OP_DROP OP_BIN2NUM`;
+export const GET_U32_BODY = `OP_SPLIT OP_NIP <4> OP_SPLIT OP_DROP <0x00> OP_CAT OP_BIN2NUM`;
 export const GET_K16_BODY = `OP_SPLIT OP_NIP <16> OP_SPLIT OP_DROP\n${invoke(FN.PACK16)}`;
 export const SLICE_BODY = `OP_TOALTSTACK OP_SPLIT OP_NIP OP_FROMALTSTACK OP_SPLIT OP_DROP`;
 export const GETB_BODY = `<2> OP_INPUTBYTECODE <3> OP_SPLIT OP_NIP`;
@@ -912,6 +912,10 @@ export function silentQ1Defs(): string {
     defineFn(GETB_BODY, FN_Q.GETB),
     defineFn(SUM_GROUP_BODY, FN_Q.SUM_GROUP),
   ].join("\n");
+}
+
+export function silentTranscriptDefs(): string {
+  return defineFn(PACK4_BODY, FN_Q.PACK4);
 }
 
 

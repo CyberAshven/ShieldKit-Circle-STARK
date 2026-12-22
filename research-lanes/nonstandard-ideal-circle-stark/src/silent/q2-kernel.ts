@@ -8,7 +8,6 @@
  * arity-8 folds, and the final Laurent polynomial.
  */
 import { defineFn, compileAsm, FN_Q, invoke, packK, packCm31, pushNum, silentQ2Defs, StackExprBuilder } from "./script.ts";
-import { concatBytes } from "../pool/bytes.ts";
 import { fneg, generatorCm, cmPowNum, fadd } from "./fastfield.ts";
 import { FRI_LAYER_SIZES, encodeK4 } from "./fri.ts";
 import {
@@ -16,27 +15,20 @@ import {
   DATA_B_HEADER_INPUT,
   HEADER_B_OFF_LAMBDA,
   QUERY_INDEX_INPUT,
+  QUERY_DEEP_BASE,
+  QUERY_DEEP_BYTES,
+  QUERY_PAIR_STRIDE,
   QUERY_Q2_BASE,
+  QUERY_RECORD_BASE,
   pushDataRaw,
 } from "./layout.ts";
+import { QUERY_FRI_OFF, QUERY_RECORD_BYTES, carrierDataOps } from "./script-io.ts";
 
 const N = FRI_LAYER_SIZES[0];
 const N1 = FRI_LAYER_SIZES[1];
 const N2 = FRI_LAYER_SIZES[2];
 const N3 = FRI_LAYER_SIZES[3];
-const FRI_PART_OFF = 2504;
 const FRI_PART_LEN = 1536;
-
-function pushHeaderLen(n: number): number {
-  return n <= 75 ? 1 : n <= 255 ? 2 : 3;
-}
-function carrierDataOps(dataLen: number): string {
-  const hl = pushHeaderLen(dataLen);
-  const body = hl + dataLen;
-  const total = body + 3; // push(redeem2) suffix
-  void total;
-  return `<${body}> OP_SPLIT OP_DROP <${hl}> OP_SPLIT OP_NIP`;
-}
 
 function conjPacked(order: number, conjugate: boolean): bigint {
   const p = generatorCm(order);
@@ -49,13 +41,31 @@ export type Q2BuildResult = { asm: string; compiled: Uint8Array };
 export function buildQ2KernelAsm(debug = false): Q2BuildResult {
   let markN = 0;
   const b = new StackExprBuilder();
-  const friPart = "friPart";
-  b.stack = [friPart];
+  b.stack = [];
   const mark = (): void => { if (debug) b.emit(`<${++markN}>`); };
 
   // Slot index from own physical input position.
   const inputIdx = b.emit("OP_INPUTINDEX")[0]!;
-  const qi = b.emitOn(inputIdx, `<${QUERY_Q2_BASE}> OP_SUB <2> OP_DIV`, 1)[0]!;
+  const qi = b.emitOn(inputIdx, `<${QUERY_Q2_BASE}> OP_SUB <${QUERY_PAIR_STRIDE}> OP_DIV`, 1)[0]!;
+  const recUnlock = b.emitOn(qi, `<${QUERY_RECORD_BASE}> OP_ADD OP_INPUTBYTECODE`, 1)[0]!;
+  const rec = b.emitOn(recUnlock, carrierDataOps(QUERY_RECORD_BYTES), 1)[0]!;
+  const friPart = b.emitOn(rec, `<${QUERY_FRI_OFF}> OP_SPLIT OP_NIP`, 1)[0]!;
+  const friLen = b.emitOn(friPart, "OP_SIZE OP_NIP", 1)[0]!;
+  b.verifyEq(friLen, b.constRef(BigInt(FRI_PART_LEN)));
+
+  const deepUnlock = b.emitOn(qi, `<${QUERY_DEEP_BASE}> OP_ADD OP_INPUTBYTECODE`, 1)[0]!;
+  const deep = b.emitOn(deepUnlock, carrierDataOps(QUERY_DEEP_BYTES), 1)[0]!;
+  const afterG0 = b.emitOn(deep, "<36> OP_SPLIT OP_NIP", 1)[0]!;
+  const [faRaw, restA] = b.emitOn(afterG0, "<36> OP_SPLIT", 2);
+  const [fbRaw, restB] = b.emitOn(restA!, "<36> OP_SPLIT", 2);
+  const [fdRaw, restD] = b.emitOn(restB!, "<36> OP_SPLIT", 2);
+  const [feRaw, fDeepCRaw] = b.emitOn(restD!, "<36> OP_SPLIT", 2);
+  const fa = b.emitOn(faRaw!, "OP_BIN2NUM", 1)[0]!;
+  const fb = b.emitOn(fbRaw!, "OP_BIN2NUM", 1)[0]!;
+  const fd = b.emitOn(fdRaw!, "OP_BIN2NUM", 1)[0]!;
+  const fe = b.emitOn(feRaw!, "OP_BIN2NUM", 1)[0]!;
+  const fDeepC = b.emitOn(fDeepCRaw!, "OP_BIN2NUM", 1)[0]!;
+  const F = b.kaddCall(b.kaddCall(b.kaddCall(b.kaddCall(fa, fb), fd), fe), fDeepC);
 
   // Index bytes from the verified query-index carrier (shared with Q1).
   const qidxUnlock = b.emit(`<${QUERY_INDEX_INPUT}> OP_INPUTBYTECODE`)[0]!;
@@ -120,6 +130,9 @@ export function buildQ2KernelAsm(debug = false): Q2BuildResult {
   };
   const raw0 = split8(vals0Blob!);
   const p0 = raw0.map((r) => b.callFn([r], FN_Q.PACK16)[0]!);
+  const k0 = b.emitOn(idxNum, `<${N1}> OP_DIV`, 1)[0]!;
+  const opened0 = b.dynamicPick(p0, k0);
+  b.verifyEq(F, opened0);
   const raw1 = split8(vals1Blob!);
   const p1 = raw1.map((r) => b.callFn([r], FN_Q.PACK16)[0]!);
   const raw2 = split8(vals2Blob!);
@@ -190,11 +203,9 @@ export function buildQ2KernelAsm(debug = false): Q2BuildResult {
   return { asm, compiled: compileAsm(asm) };
 }
 
-export function q2Unlock(friPart: Uint8Array): { unlock: Uint8Array; redeem: Uint8Array } {
-  if (friPart.length !== 1536) throw new Error("Q2 friPart length");
+export function q2Unlock(): { unlock: Uint8Array; redeem: Uint8Array } {
   const { compiled } = buildQ2KernelAsm();
-  const redeem = compiled;
-  return { unlock: concatBytes(pushDataRaw(friPart), pushDataRaw(redeem)), redeem };
+  return { unlock: pushDataRaw(compiled), redeem: compiled };
 }
 
 void encodeK4;
