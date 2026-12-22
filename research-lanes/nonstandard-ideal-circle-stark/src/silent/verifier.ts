@@ -22,7 +22,10 @@ import { kElToK4, k4ToKEl } from "./deep.ts";
 import {
   buildClaimGroups,
   evaluateConstraintsAtPoint,
+  SILENT_FIXED_BASE,
+  SILENT_FIXED_COUNT,
   SILENT_TRACE_COMMIT_COLUMNS,
+  silentFixedTableValuesAtZ,
   quotientValueAtZ,
   silentAlphaPowers,
   silentClaimSpecs,
@@ -115,6 +118,14 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
       if (v === undefined) throw new Error(`missing claim ${col}@${offset}`);
       return v;
     };
+    // Bind committed fixed-table claims at z to the protocol tables derived from pub.
+    const expectedFixed = silentFixedTableValuesAtZ(z, pub);
+    if (expectedFixed.length !== SILENT_FIXED_COUNT) return fail("fixed table count");
+    for (let i = 0; i < expectedFixed.length; i += 1) {
+      if (!k4Eq(claimLookup(SILENT_FIXED_BASE + i, 0), expectedFixed[i]!)) {
+        return fail(`fixed table binding ${i}`);
+      }
+    }
     const alphaPows = silentAlphaPowers(k4ToKEl(alpha4), 180);
     const point = evaluateConstraintsAtPoint(claimLookup, { alphaPows, pub });
     const Cz = point.value;

@@ -140,6 +140,14 @@ export function tableToLaurent(table: ArrayLike<number>): LaurentColumn {
   return laurentFromTrace(vals);
 }
 
+
+/** Evaluate the fixed tables (selectors, constants, load selectors) in commit-1 order at z. */
+export function silentFixedTableValuesAtZ(z: K4, pub: SilentPublic): K4[] {
+  const tables = silentFixedTableColumns(pub);
+  const powers = kPowers(z, T / 2);
+  return tables.map((t) => evalLaurentColumnK(tableToLaurent(t), powers));
+}
+
 export function silentAlphaPowers(alpha: KEl, count: number): K4[] {
   const out: K4[] = [];
   let ap: KEl = kEl(1n, 0n, 0n, 0n);
