@@ -22,17 +22,15 @@ import { kElToK4, k4ToKEl } from "./deep.ts";
 import {
   buildClaimGroups,
   evaluateConstraintsAtPoint,
-  SILENT_FIXED_BASE,
-  SILENT_FIXED_COUNT,
   SILENT_TRACE_COMMIT_COLUMNS,
-  silentFixedTableValuesAtZ,
   quotientValueAtZ,
   silentAlphaPowers,
   silentClaimSpecs,
   zTAt,
 } from "./deep.ts";
 import { decodeK4, domainPointK4, finalPolyEval, foldCoset, verifyFriCoset, FRI_FINAL_SIZE, FRI_LAYER_SIZES, FRI_QUERIES, GRIND_BITS } from "./fri.ts";
-import { readU32Le, SilentMerkle, TRACE_ROW_BYTES } from "./merkle.ts";
+import { FIXED_ROW_BYTES, FIXED_TABLE_COLUMNS, readU32Le, SilentMerkle, TRACE_ROW_BYTES } from "./merkle.ts";
+import { SILENT_FIXED_ROOT } from "./fixedRoot.ts";
 import { SILENT_T } from "./sha-trace.ts";
 import {
   deriveAlpha,
@@ -118,14 +116,6 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
       if (v === undefined) throw new Error(`missing claim ${col}@${offset}`);
       return v;
     };
-    // Bind committed fixed-table claims at z to the protocol tables derived from pub.
-    const expectedFixed = silentFixedTableValuesAtZ(z, pub);
-    if (expectedFixed.length !== SILENT_FIXED_COUNT) return fail("fixed table count");
-    for (let i = 0; i < expectedFixed.length; i += 1) {
-      if (!k4Eq(claimLookup(SILENT_FIXED_BASE + i, 0), expectedFixed[i]!)) {
-        return fail(`fixed table binding ${i}`);
-      }
-    }
     const alphaPows = silentAlphaPowers(k4ToKEl(alpha4), 180);
     const point = evaluateConstraintsAtPoint(claimLookup, { alphaPows, pub });
     const Cz = point.value;
@@ -167,9 +157,13 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
       if (q !== indices[qi]) return fail(`query ${qi} index mismatch`);
       if (q < 0 || q >= N) return fail(`query ${qi} range`);
       if (qp.traceRow.length !== TRACE_ROW_BYTES) return fail(`query ${qi} trace row length`);
+      if (qp.fixedRow.length !== FIXED_ROW_BYTES) return fail(`query ${qi} fixed row length`);
       if (qp.quotientRow.length !== 64) return fail(`query ${qi} quotient row length`);
       if (!SilentMerkle.verifyRow(qp.traceRow, q, qp.tracePath, proof.traceRoot)) {
         return fail(`query ${qi} trace merkle`);
+      }
+      if (!SilentMerkle.verifyRow(qp.fixedRow, q, qp.fixedPath, SILENT_FIXED_ROOT)) {
+        return fail(`query ${qi} fixed table merkle`);
       }
       if (!SilentMerkle.verifyRow(qp.quotientRow, q, qp.quotientPath, proof.quotientRoot)) {
         return fail(`query ${qi} quotient merkle`);
@@ -177,6 +171,8 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
       // Decode rows.
       const cols = new Array<number>(SILENT_TRACE_COMMIT_COLUMNS);
       for (let c = 0; c < SILENT_TRACE_COMMIT_COLUMNS; c += 1) cols[c] = readU32Le(qp.traceRow, 4 * c);
+      const fixedCols = new Array<number>(FIXED_TABLE_COLUMNS);
+      for (let c = 0; c < FIXED_TABLE_COLUMNS; c += 1) fixedCols[c] = readU32Le(qp.fixedRow, 4 * c);
       const mAt = [
         readU32Le(qp.traceRow, 4 * SILENT_TRACE_COMMIT_COLUMNS),
         readU32Le(qp.traceRow, 4 * (SILENT_TRACE_COMMIT_COLUMNS + 1)),
@@ -196,7 +192,11 @@ export function verifySilentProof(proof: SilentProof, pub: SilentPublic, seed: U
           const cl = grp.claims[k]!;
           const w = groupPows[j]![k]!;
           if (cl.kind === "column") {
-            Gj = k4Add(Gj, k4Scale(w, cols[cl.column]!));
+            const scalar =
+              cl.column < SILENT_TRACE_COMMIT_COLUMNS
+                ? cols[cl.column]!
+                : fixedCols[cl.column - SILENT_TRACE_COMMIT_COLUMNS]!;
+            Gj = k4Add(Gj, k4Scale(w, scalar));
           } else {
             Gj = k4Add(Gj, k4Mul(w, qtAt[cl.index]!));
           }

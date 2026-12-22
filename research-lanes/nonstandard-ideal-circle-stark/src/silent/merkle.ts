@@ -85,9 +85,12 @@ export function readU32Le(bytes: Uint8Array, offset: number): number {
   ) >>> 0;
 }
 
-/** 118 trace columns + 43 fixed tables + 4 limbs of M = 165 uint32 LE = 660 bytes. */
-export const TRACE_COMMIT_COLUMNS = 161;
+/** Commit 1: 118 trace columns + 4 limbs of M = 122 uint32 LE = 488 bytes. */
+export const TRACE_COMMIT_COLUMNS = 118;
 export const TRACE_ROW_BYTES = (TRACE_COMMIT_COLUMNS + 4) * 4;
+/** Fixed protocol tables: 55 M31 values = 220 bytes per row (fixed Merkle root). */
+export const FIXED_TABLE_COLUMNS = 55;
+export const FIXED_ROW_BYTES = FIXED_TABLE_COLUMNS * 4;
 /** 4 quotient K elements = 16 uint32 LE = 64 bytes. */
 export const QUOTIENT_ROW_BYTES = 16 * 4;
 
@@ -105,6 +108,16 @@ export function encodeTraceRow(
   }
   for (let l = 0; l < 4; l += 1) {
     writeU32Le(out, o, m[l]![at]!);
+    o += 4;
+  }
+  return out;
+}
+
+export function encodeFixedRow(columns: readonly ArrayLike<number>[], at: number, out = new Uint8Array(FIXED_ROW_BYTES)): Uint8Array {
+  if (columns.length !== FIXED_TABLE_COLUMNS) throw new Error("encodeFixedRow width");
+  let o = 0;
+  for (let c = 0; c < FIXED_TABLE_COLUMNS; c += 1) {
+    writeU32Le(out, o, columns[c]![at]!);
     o += 4;
   }
   return out;

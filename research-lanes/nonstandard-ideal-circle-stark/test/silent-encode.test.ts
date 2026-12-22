@@ -18,8 +18,10 @@ function fakeProof(): SilentProof {
     qtSamples: Array.from({ length: 4 }, (_, i) => k4(50 + i)),
     queries: Array.from({ length: 27 }, (_, qi) => ({
       index: qi * 1000 + 7,
-      traceRow: Uint8Array.from({ length: 660 }, (_, i) => (i + qi) & 0xff),
+      traceRow: Uint8Array.from({ length: 488 }, (_, i) => (i + qi) & 0xff),
       tracePath: path(18, qi),
+      fixedRow: Uint8Array.from({ length: 220 }, (_, i) => (i * 5 + qi) & 0xff),
+      fixedPath: path(18, qi + 150),
       quotientRow: Uint8Array.from({ length: 64 }, (_, i) => (i * 3 + qi) & 0xff),
       quotientPath: path(18, qi + 100),
       cosets: [
@@ -44,5 +46,5 @@ test("silent proof wire format round-trips and has fixed size", () => {
   assert.deepEqual(q.friRoots, p.friRoots);
   assert.deepEqual(q.queries[3]!.cosets[1]!.values, p.queries[3]!.cosets[1]!.values);
   assert.deepEqual(q.queries[26]!.tracePath, p.queries[26]!.tracePath);
-  assert.equal(bytes.length, 99892);
+  assert.equal(bytes.length, 116932);
 });

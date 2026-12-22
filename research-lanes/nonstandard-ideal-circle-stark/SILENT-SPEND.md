@@ -76,22 +76,23 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
 
 ## 5. Proof
 
-- Commit 1: N = 2^18 LDE rows over d_i = g_{2N}^{2i+1}. Each row is 165 uint32 LE
-  (118 M31 trace columns, then 43 fixed M31 tables as columns 118..160: 18 selectors,
-  17 constant tables, 8 ring-load selectors, then 4 M31 limbs of the K-valued
-  polynomial M), 660 bytes; leaf = SHA256(row bytes). M has Laurent support
-  [-T/2, T/2-1] in K so zeta^{T/2} M has degree < T. Trace/quotient Merkle trees use
-  natural domain-index leaf order: node = SHA256(l||r), single-leaf path depth
-  log2(N), 32-byte caps. Committing the fixed tables as trace columns lets the AIR at
-  z read their claimed values like any other column (no dense table evaluation in the
-  verifier).
+- Commit 1: N = 2^18 LDE rows over d_i = g_{2N}^{2i+1}. Each row is 122 uint32 LE
+  (118 M31 trace columns then 4 M31 limbs of the K-valued polynomial M), 488 bytes;
+  leaf = SHA256(row bytes). M has Laurent support [-T/2, T/2-1] in K so zeta^{T/2} M
+  has degree < T. Trace/quotient Merkle trees use natural domain-index leaf order:
+  node = SHA256(l||r), single-leaf path depth log2(N), 32-byte caps.
+- Fixed protocol tables: 55 static M31 tables in 173 logical column ids 118..172
+  (34 selectors, 13 constant tables, 8 ring-load selectors, and 16 one-hot digest-row
+  indicators). Their N LDE rows (55 uint32 LE = 220 bytes) form a static Merkle tree
+  with constant root
+  97ca9b1afa0a9b3f5670ad102861d7eb06612b2b02ecdca5c9c6da8ca4b6c6c5. The 16
+  digest-row / public digest limbs are evaluated directly from the public inputs in
+  the constraint formula, so all 55 tables are independent of pub.
 - Transcript: seed is the 32-byte transaction/public-statement digest. Each K challenge
   is four big-endian u32 limbs of a SHA-256 hash reduced mod p (tags: silent/alpha,
   silent/z, silent/gamma, silent/delta, silent/lambda, silent/grind, silent/query).
   alpha after traceRoot; commit 2; z after traceRoot+quotientRoot; gamma and delta after
-  z and the encoded samples (456 claim values in canonical order, then 4 qt_i(z)).
-  The verifier binds the 43 claimed fixed-table column values at z to the protocol
-  tables derived from pub before evaluating C(z).
+  z and the encoded samples (468 claim values in canonical order, then 4 qt_i(z)).
 - alpha. Quotient Q = sum alpha^k C_k / Zt, Zt = zeta^{T/2} + zeta^{-T/2}.
   A real column has symmetric Laurent support [-T/2, T/2]; each C_k is degree <= 3 in
   columns times one selector, so C_k has support [-2T, 2T] and Q has support
@@ -103,9 +104,9 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
 - Commit 2: qt_i = zeta^{-T/2} q_i, support [-T/2, T/2-1] in K (blinding keeps
   deg q_i < T). Each of the N rows is 4 K elements (16 uint32 LE, 64 bytes);
   leaf = SHA256(row bytes).
-- z in K. Samples are K-valued. Required pairs are the 456 (column, offset) references
+- z in K. Samples are K-valued. Required pairs are the 468 (column, offset) references
   of the 180 canonical constraints (413 trace-column references at offsets 0,-1,-2,-3,
-  -4,-5,-7,-8,-15,-16,-68,+144,+512 plus the 43 fixed columns at offset 0), evaluated
+  -4,-5,-7,-8,-15,-16,-68,+144,+512 plus the 55 fixed columns at offset 0), evaluated
   at z*g_T^offset, plus qt_i(z). AIR check at z:
   C(z) = sum alpha^k C_k(z) = Z_T(z) Q(z), with Q(z) = z^{-T} sum_i z^{i*3T/4} qt_i(z).
 - gamma, delta. F(zeta) = M(zeta) + sum_j delta^j (G_j(zeta) - V_j)/(zeta - z_j),
@@ -126,8 +127,9 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
   polynomial at the layer-3 domain point.
 - 20-bit grind (top 20 bits of SHA-256 grind hash zero, tag silent/grind over roots,
   samples, final coefficients and u32 nonce), then 27 queries (tag silent/query; unique
-  first-fold orbits i0 = q mod N/8). A query opens one trace row at q (660 B + 18-node
-  path), one quotient row at q (64 B + 18-node path), and three FRI cosets at bases
+  first-fold orbits i0 = q mod N/8). A query opens one trace row at q (488 B + 18-node
+  path), one fixed-table row at q (220 B + 18-node path to the fixed root), one
+  quotient row at q (64 B + 18-node path), and three FRI cosets at bases
   i0 = q mod N/8, i1 = i0 mod N/64, i2 = i1 mod N/512. The verifier recomputes
   F(d_q) from the opened trace/quotient rows and claims, checks the layer-0 coset
   contains it, checks each fold against the next layer's opened point, and checks the
@@ -154,12 +156,12 @@ Implemented and locally tested:
 - `src/silent/quotient.ts`: 180 canonical constraints combined with alpha on a 4T domain; C
   vanishes on the trace domain; Q = C/Z_T support measured exactly [-3T/2, 3T/2]; chunk split.
 - `src/silent/fastfield.ts` (K4 section): Number QM31 ops, K-valued Laurent LDE evaluation.
-- `src/silent/merkle.ts`, `src/silent/commit.ts`: random M, blinded q_i chunks, qt_i LDE, and
-  streaming commit-1 (660-byte rows: 118 trace + 43 fixed tables + 4 M) / commit-2 (64-byte
-  rows) SHA-256 Merkle trees.
+- `src/silent/merkle.ts`, `src/silent/commit.ts`: random M, blinded q_i chunks, qt_i LDE,
+  streaming commit-1 (488-byte rows), static fixed-table tree (220-byte rows, root in
+  src/silent/fixedRoot.ts), and commit-2 (64-byte rows) SHA-256 Merkle trees.
 - Flags-constant constraint C8 uses row u=5..19 compared at offset -1, so the sampled offsets are
-  exactly 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512 (413 trace claim pairs), plus 43
-  fixed-table columns at offset 0; 456 claim pairs total.
+  exactly 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512 (413 trace claim pairs), plus 55
+  static fixed-table columns at offset 0; 468 claim pairs total.
 - `src/silent/deep.ts`: point constraint evaluation in K (180 canonical constraints), sample
   claims, AIR identity at z, DEEP F evaluation and K Laurent coefficient extraction. Measured:
   F has exactly T=4096 nonzero coefficients on [-T/2,T/2-1] and zero outside.
@@ -168,8 +170,15 @@ Implemented and locally tested:
   FRI folds, bit-reversed FRI trees, 20-bit grind, 27 queries, final 8-coeff check). Honest full
   proof verifies (~90-105 s prove, ~0.2 s verify) and claim/qt/final/nonce/query/root mutations
   reject.
-- `src/silent/encode.ts`: fixed wire format "SLNT0001", **99,892 bytes** (97.6 KiB) total
-  (header 7,660 B + 27 queries x 3,416 B). Round-trips and the decoded full proof verifies.
+- `src/silent/encode.ts`: fixed wire format "SLNT0001", **116,932 bytes** (114.2 KiB)
+  total (header 7,852 B + 27 queries x 4,040 B). Round-trips and the decoded full proof
+  verifies.
 
 Not yet implemented: Script verifier kernels (packed K arithmetic, AIR/DEEP check, FRI folds,
 transcript/SHA checks, proof sharding), pool covenant/transaction, and Chipnet landing.
+
+Script plan: the static fixed root is a lock constant; a query kernel opens trace/fixed/
+quotient rows and three FRI cosets, recomputes F(d_q), checks folds and final polynomial.
+A global kernel checks transcript/SHA, grind/query indices, public digest limbs, and the AIR
+identity at z. Shared derived values (weights/V_j) can be supplied in proof data and checked
+once by the global kernel.

@@ -7,9 +7,12 @@
  */
 import { fadd, fsub, F_P, ldeKLaurent } from "./fastfield.ts";
 import {
+  encodeFixedRow,
   encodeQuotientRow,
   encodeTraceRow,
   SilentMerkle,
+  FIXED_ROW_BYTES,
+  FIXED_TABLE_COLUMNS,
   QUOTIENT_ROW_BYTES,
   TRACE_COMMIT_COLUMNS,
   TRACE_ROW_BYTES,
@@ -144,6 +147,20 @@ export function buildQuotientCommitment(qtLde: Float64Array[][]): SilentMerkle {
   const buf = new Uint8Array(QUOTIENT_ROW_BYTES);
   for (let i = 0; i < n; i += 1) {
     encodeQuotientRow(qtLde, i, buf);
+    hashes[i] = sha256(buf);
+  }
+  return new SilentMerkle(hashes);
+}
+
+
+/** Static fixed-table Merkle tree over the N-point LDE domain (root is a protocol constant). */
+export function buildFixedCommitment(fixedLde: Float64Array[]): SilentMerkle {
+  if (fixedLde.length !== FIXED_TABLE_COLUMNS) throw new Error("fixed commitment columns");
+  const n = fixedLde[0]!.length;
+  const hashes: Uint8Array[] = new Array(n);
+  const buf = new Uint8Array(FIXED_ROW_BYTES);
+  for (let i = 0; i < n; i += 1) {
+    encodeFixedRow(fixedLde, i, buf);
     hashes[i] = sha256(buf);
   }
   return new SilentMerkle(hashes);

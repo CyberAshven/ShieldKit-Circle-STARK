@@ -20,6 +20,7 @@ import {
 import { kElToK4, k4ToKEl } from "./deep.ts";
 import {
   blindQuotientChunks,
+  buildFixedCommitment,
   buildQuotientCommitment,
   buildTraceCommitment,
   makeM31Rng,
@@ -48,7 +49,9 @@ import {
   foldLayer,
   FRI_LAYER_SIZES,
 } from "./fri.ts";
-import { encodeQuotientRow, encodeTraceRow } from "./merkle.ts";
+import { encodeFixedRow, encodeQuotientRow, encodeTraceRow } from "./merkle.ts";
+import { SILENT_FIXED_ROOT } from "./fixedRoot.ts";
+import { bytesToHex } from "../pool/bytes.ts";
 import {
   deriveAlpha,
   deriveDelta,
@@ -98,10 +101,14 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
   const domain = buildColumnDomain(trace.rows, N);
   const fixedLC = silentFixedTableLaurent(pub);
   const fixedL = fixedLC.map((lc) => ldeColumn(lc, N));
+  const fixedTree = buildFixedCommitment(fixedL);
+  if (bytesToHex(fixedTree.root) !== bytesToHex(SILENT_FIXED_ROOT)) {
+    throw new Error("silent prover: fixed table root mismatch");
+  }
   const allLC = [...domain.LC, ...fixedLC];
   const allL = [...domain.L, ...fixedL];
   const mCommit = makeMCommit(N, mRng);
-  const traceTree = buildTraceCommitment(allL, mCommit);
+  const traceTree = buildTraceCommitment(domain.L, mCommit);
   const traceRoot = traceTree.root;
 
   // alpha and commit 2.
@@ -187,8 +194,10 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
   const indices = deriveQueryIndices(seed, traceRoot, quotientRoot, claimsBytes, friRoots, finalCoeffs, nonce, N);
 
   const queries: SilentQueryProof[] = indices.map((q) => {
-    const traceRow = encodeTraceRow(allL, mCommit.lde, q);
+    const traceRow = encodeTraceRow(domain.L, mCommit.lde, q);
     const tracePath = traceTree.path(q);
+    const fixedRow = encodeFixedRow(fixedL, q);
+    const fixedPath = fixedTree.path(q);
     const quotientRow = encodeQuotientRow(qtLde, q);
     const quotientPath = quotientTree.path(q);
     const i0 = q % N1;
@@ -204,6 +213,8 @@ export function proveSilent(trace: SilentTrace, opts: ProveSilentOptions): Silen
       index: q,
       traceRow,
       tracePath,
+      fixedRow,
+      fixedPath,
       quotientRow,
       quotientPath,
       cosets: [

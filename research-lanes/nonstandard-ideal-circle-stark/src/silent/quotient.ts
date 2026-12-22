@@ -296,6 +296,7 @@ export function buildSilentRawTables(pub: SilentPublic): SilentRawTables {
     hold: new Array(T).fill(0),
     amt13: new Array(T).fill(0),
     amt12: new Array(T).fill(0),
+    ...Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`digRow${i}`, new Array(T).fill(0)])),
   };
   const constTables: Record<string, number[]> = {
     ivAlo: new Array(T).fill(0),
@@ -311,10 +312,6 @@ export function buildSilentRawTables(pub: SilentPublic): SilentRawTables {
     expNf: new Array(T).fill(0),
     tagLo: new Array(T).fill(0),
     tagHi: new Array(T).fill(0),
-    digAlo: new Array(T).fill(0),
-    digAhi: new Array(T).fill(0),
-    digElo: new Array(T).fill(0),
-    digEhi: new Array(T).fill(0),
   };
   const loadTables: number[][] = Array.from({ length: 8 }, () => new Array(T).fill(0));
   const set = (tbl: number[], r: number, v: number) => {
@@ -325,7 +322,7 @@ export function buildSilentRawTables(pub: SilentPublic): SilentRawTables {
   for (const r of hold.keys()) selTables.hold![r] = 1;
 
   const tagJobs: Record<number, Uint8Array> = { 0: TAG_AD, 1: TAG_CM, 21: TAG_NF, 22: TAG_CM, 23: TAG_CM };
-  const pubDigests = [pub.root, pub.nf, pub.cm1, pub.cm2];
+  void pub;
 
   for (let job = 0; job < JOBS; job += 1) {
     const base = jobBase(job);
@@ -377,21 +374,14 @@ export function buildSilentRawTables(pub: SilentPublic): SilentRawTables {
     }
     for (let k = 0; k < 8; k += 1) set(loadTables[k]!, (base + 138 + k) % T, 1);
   }
-  // Digest rows for J20..J23 and their expected limbs.
+  // Digest rows for J20..J23: fixed one-hot row indicators (public values stay in the AIR formula).
   for (let j = 0; j < 4; j += 1) {
     const job = 20 + j;
     const base = jobBase(job);
-    const bytes = pubDigests[j]!;
-    const words = Array.from({ length: 8 }, (_, i) => readU32BE(bytes, i * 4));
     for (let i = 0; i < 4; i += 1) {
       const r = base + 139 - i;
       set(selTables.digest!, r, 1);
-      const aw = words[i]!;
-      const ew = words[i + 4]!;
-      set(constTables.digAlo!, r, aw & 0xffff);
-      set(constTables.digAhi!, r, (aw >>> 16) & 0xffff);
-      set(constTables.digElo!, r, ew & 0xffff);
-      set(constTables.digEhi!, r, (ew >>> 16) & 0xffff);
+      set(selTables[`digRow${j * 4 + i}`]!, r, 1);
     }
   }
   const base22 = jobBase(22);
@@ -438,6 +428,34 @@ export function evaluateQuotient(
   const idx = makeIdxMap(M, shiftFactor);
   const F = buildFormulas(L, M, idx);
   const { sel, loadSel, consts } = buildSelectorsAndConstants(M, pub);
+  // Public digest limb LDEs = linear combinations of fixed digest-row indicators.
+  const pubDigests = [pub.root, pub.nf, pub.cm1, pub.cm2];
+  const digWords = pubDigests.map((bytes) => Array.from({ length: 8 }, (_, i) => readU32BE(bytes, i * 4)));
+  const digLde: Record<string, Float64Array> = {
+    digAlo: new Float64Array(M),
+    digAhi: new Float64Array(M),
+    digElo: new Float64Array(M),
+    digEhi: new Float64Array(M),
+  };
+  for (let j = 0; j < 4; j += 1) {
+    for (let i = 0; i < 4; i += 1) {
+      const rowLde = sel[`digRow${j * 4 + i}`]!;
+      const aw = digWords[j]![i]!;
+      const ew = digWords[j]![i + 4]!;
+      const coeffs: [string, number][] = [
+        ["digAlo", aw & 0xffff],
+        ["digAhi", (aw >>> 16) & 0xffff],
+        ["digElo", ew & 0xffff],
+        ["digEhi", (ew >>> 16) & 0xffff],
+      ];
+      for (const [key, c] of coeffs) {
+        if (c === 0) continue;
+        const dst = digLde[key]!;
+        const cc = c;
+        for (let x = 0; x < M; x += 1) dst[x] = fadd(dst[x]!, fmul(rowLde[x]!, cc));
+      }
+    }
+  }
 
   // Alpha powers (K limbs) as Numbers.
   const alphaPows: number[][] = [];
@@ -774,7 +792,7 @@ export function evaluateQuotient(
     [COL.EHI, "digEhi"],
   ] as [number, string][]) {
     for (let i = 0; i < M; i += 1) {
-      scratch[i] = fsub(fmul(sel.digest![i]!, get(col, i)), consts[key]![i]!);
+      scratch[i] = fsub(fmul(sel.digest![i]!, get(col, i)), digLde[key]![i]!);
     }
     emit(scratch);
   }
