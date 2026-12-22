@@ -77,8 +77,14 @@ Sampled offsets: 0,-1,-2,-3,-4,-5,-7,-8,-15,-16,-68,+144,+512.
 ## 5. Proof
 
 - Commit 1: trace columns plus a random K-valued polynomial M (4 limbs), leaf = 122 uint32 LE.
-- alpha. Quotient Q = sum alpha^k C_k / Zt, Zt = zeta^{T/2} + zeta^{-T/2}. Exponents of Q lie in [-T, 2T-8].
-  Q = zeta^{-T} sum_{i<4} zeta^{i*3T/4} q_i, blinded with q_i += zeta^{3T/4} t_i - t_{i-1}, deg t < T/4.
+- alpha. Quotient Q = sum alpha^k C_k / Zt, Zt = zeta^{T/2} + zeta^{-T/2}.
+  A real column has symmetric Laurent support [-T/2, T/2]; each C_k is degree <= 3 in
+  columns times one selector, so C_k has support [-2T, 2T] and Q has support
+  [-3T/2, 3T/2] (measured, src/silent/quotient.ts).
+  Q = zeta^{-3T/2} sum_{i<4} zeta^{i*3T/4} q_i, where q_i are the four chunks of
+  zeta^{3T/2} Q (chunks 0..2 degrees < 3T/4; chunk 3 degree <= 3T/4, 3T/4+1 coeffs).
+  Blinded with q_i += zeta^{3T/4} t_i - t_{i-1}, t_{-1} = t_3 = 0, deg t_i < T/4
+  (i = 0,1,2); the four shifted terms telescope to zero.
 - Commit 2: qt_i = zeta^{-T/2} q_i, leaf = 4 K elements.
 - z in K. Samples: every (column, offset) at z*g_T^offset, and qt_i(z).
 - gamma, delta. F(zeta) = M(zeta) + sum_j delta^j (sum_{k in group j} gamma^k f_k(zeta) - V_j)/(zeta - z_j).
