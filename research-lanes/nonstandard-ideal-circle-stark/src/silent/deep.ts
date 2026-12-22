@@ -58,7 +58,7 @@ const WEIGHTS = Array.from({ length: 16 }, (_, j) => 1 << j);
 
 export const SILENT_SAMPLE_OFFSETS = [0, -1, -2, -3, -4, -5, -7, -8, -15, -16, -68, 144, 512] as const;
 /** Number of (column, offset) claims after committing fixed tables as columns 118..160. */
-export const SILENT_CLAIM_COUNT = 456;
+export const SILENT_CLAIM_COUNT = 468;
 export type SilentOffset = (typeof SILENT_SAMPLE_OFFSETS)[number];
 
 function kxor3(a: K4, b: K4, c: K4): K4 {
@@ -111,11 +111,12 @@ export const SILENT_SEL_BASE = SILENT_FIXED_BASE;
 export const SILENT_CONST_BASE = SILENT_SEL_BASE + SILENT_SEL_KEYS.length;
 export const SILENT_LOAD_BASE = SILENT_CONST_BASE + SILENT_CONST_KEYS.length;
 export const SILENT_FIXED_COUNT = SILENT_SEL_KEYS.length + SILENT_CONST_KEYS.length + SILENT_LOAD_COUNT;
-export const SILENT_TRACE_COMMIT_COLUMNS = SILENT_FIXED_BASE + SILENT_FIXED_COUNT;
+export const SILENT_TRACE_COMMIT_COLUMNS = 118;
+export const SILENT_ALL_COLUMNS = SILENT_FIXED_BASE + SILENT_FIXED_COUNT;
 const SEL_COL: Record<string, number> = Object.fromEntries(SILENT_SEL_KEYS.map((k, i) => [k, SILENT_SEL_BASE + i]));
 const CONST_COL: Record<string, number> = Object.fromEntries(SILENT_CONST_KEYS.map((k, i) => [k, SILENT_CONST_BASE + i]));
-if (SILENT_FIXED_COUNT !== 43 || SILENT_TRACE_COMMIT_COLUMNS !== 161) {
-  throw new Error(`fixed table count mismatch: ${SILENT_FIXED_COUNT}, ${SILENT_TRACE_COMMIT_COLUMNS}`);
+if (SILENT_FIXED_COUNT !== 55 || SILENT_ALL_COLUMNS !== 173) {
+  throw new Error(`fixed table count mismatch: ${SILENT_FIXED_COUNT}, ${SILENT_ALL_COLUMNS}`);
 }
 
 /** Raw M31 fixed tables in commit-1 column order (selectors, constants, load selectors). */
@@ -476,14 +477,33 @@ export function evaluateConstraintsAtPoint(
     emit(k4Mul(g(SEL_COL.hold!), k4Sub(g(col), g(col, -8))));
   }
 
-  // C14 digest rows (4).
-  for (const [col, key] of [
-    [COL.ALO, "digAlo"],
-    [COL.AHI, "digAhi"],
-    [COL.ELO, "digElo"],
-    [COL.EHI, "digEhi"],
-  ] as [number, string][]) {
-    emit(k4Sub(k4Mul(g(SEL_COL.digest!), g(col)), g(CONST_COL[key]!)));
+  // C14 digest rows (4): expected limbs from public digests times fixed row indicators.
+  {
+    const pubDigests = [pub.root, pub.nf, pub.cm1, pub.cm2];
+    const digWords = pubDigests.map((bytes) => Array.from({ length: 8 }, (_, i) => readU32BE(bytes, i * 4)));
+    const limbOf = (key: string, j: number, i: number): number => {
+      const aw = digWords[j]![i]!;
+      const ew = digWords[j]![i + 4]!;
+      if (key === "digAlo") return aw & 0xffff;
+      if (key === "digAhi") return (aw >>> 16) & 0xffff;
+      if (key === "digElo") return ew & 0xffff;
+      return (ew >>> 16) & 0xffff;
+    };
+    for (const [col, key] of [
+      [COL.ALO, "digAlo"],
+      [COL.AHI, "digAhi"],
+      [COL.ELO, "digElo"],
+      [COL.EHI, "digEhi"],
+    ] as [number, string][]) {
+      let expected = K4_ZERO;
+      for (let j = 0; j < 4; j += 1) {
+        for (let i = 0; i < 4; i += 1) {
+          const c = limbOf(key, j, i);
+          expected = k4Add(expected, k4Scale(g(SEL_COL[`digRow${j * 4 + i}`]!), c));
+        }
+      }
+      emit(k4Sub(k4Mul(g(SEL_COL.digest!), g(col)), expected));
+    }
   }
 
   if (idx !== 180) throw new Error(`point constraint count ${idx}`);

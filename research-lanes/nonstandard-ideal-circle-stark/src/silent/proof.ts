@@ -10,6 +10,8 @@ export type SilentQueryProof = {
   index: number;
   traceRow: Uint8Array;
   tracePath: Uint8Array[];
+  fixedRow: Uint8Array;
+  fixedPath: Uint8Array[];
   quotientRow: Uint8Array;
   quotientPath: Uint8Array[];
   cosets: [SilentCosetOpening, SilentCosetOpening, SilentCosetOpening];
