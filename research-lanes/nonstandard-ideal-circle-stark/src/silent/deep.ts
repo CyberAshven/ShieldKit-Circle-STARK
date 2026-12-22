@@ -57,6 +57,8 @@ const Q28 = 268435456;
 const WEIGHTS = Array.from({ length: 16 }, (_, j) => 1 << j);
 
 export const SILENT_SAMPLE_OFFSETS = [0, -1, -2, -3, -4, -5, -7, -8, -15, -16, -68, 144, 512] as const;
+/** Number of (column, offset) claims required by the 180 canonical constraints. */
+export const SILENT_CLAIM_COUNT = 413;
 export type SilentOffset = (typeof SILENT_SAMPLE_OFFSETS)[number];
 
 function kxor3(a: K4, b: K4, c: K4): K4 {
@@ -501,6 +503,7 @@ export function silentClaimSpecs(): { column: number; offset: SilentOffset }[] {
     specs.push({ column, offset });
   }
   specs.sort((a, b) => offsetIndex.get(a.offset)! - offsetIndex.get(b.offset)! || a.column - b.column);
+  if (specs.length !== SILENT_CLAIM_COUNT) throw new Error(`claim count ${specs.length} != ${SILENT_CLAIM_COUNT}`);
   return specs;
 }
 
