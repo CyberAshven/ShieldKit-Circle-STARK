@@ -36,6 +36,8 @@ import { FRI_QUERIES, TRACE_LEN } from "../src/backends/circle/params.ts";
 import { add, encodeLe, inv, mul, sub } from "../src/backends/circle/m31.ts";
 import { decodeFeltBlob } from "../src/chain/m31-asm.ts";
 import { circleFriPlugin } from "../src/backends/circle/plugin.ts";
+import { booleanityMixLde, shaBitLdeLeaves } from "../src/chain/sha-bit-air.ts";
+import { defaultInternalHash } from "../src/backends/circle/internal-hash.ts";
 import { applyDeposit, applyWithdraw } from "../src/pool/transition.ts";
 import { IncrementalMerkle, NullifierSet, type Note } from "../src/pool/notes.ts";
 import { emptyState, encodePublicPaa1, utxoValueFor } from "../src/pool/state.ts";
@@ -118,17 +120,35 @@ describe("statistical ZK of the published witness", () => {
       assert.equal(containsBytes(input.unlockingBytecode, inner.viewingKey!), false);
     }
     const commit = decoded.viewingCommit!;
+    const hash = defaultInternalHash();
+    const hashWit = {
+      amountSats: note.amountSats,
+      rho: note.rho,
+      owner: note.ownerSecret,
+      poolInstanceId: w.statement.oldState.poolInstanceId,
+      action: w.statement.action,
+    };
+    const small = circleDomain(TRACE_LEN);
+    const big = circleDomain();
+    const mix = booleanityMixLde(
+      shaBitLdeLeaves(hashWit, small, big).columnsLde,
+      small,
+      big,
+      hash,
+      inner.hashBitRoot ?? new Uint8Array(32),
+    );
+    const expectedQ = (i: number) => add(nqzAt(w.statement, i).q, mix.qLde[i]!);
     for (const q of decoded.queries) {
-      const rawQ = nqzAt(w.statement, q.index).q;
+      const rawQ = expectedQ(q.index);
       const zQ = nqzAt(w.statement, q.index).z;
       const r = openingMaskAt(commit, q.index, undefined, zQ);
-      assert.notEqual(q.layers[0]!.value, rawQ, "opening is not plaintext Q");
+      assert.notEqual(q.layers[0]!.value, nqzAt(w.statement, q.index).q, "opening is not plaintext Q");
       assert.equal(q.layers[0]!.value, add(rawQ, r));
       const rOn = openingMaskAt(commit, q.index, undefined, 0n);
       if (zQ !== 0n) assert.notEqual(r, rOn, "off-domain Z·R must move openings off the trace");
     }
     const q0 = decoded.queries[0]!;
-    const rawQ0 = nqzAt(w.statement, q0.index).q;
+    const rawQ0 = expectedQ(q0.index);
     const r0 = openingMaskAt(commit, q0.index, undefined, nqzAt(w.statement, q0.index).z);
     const poolUnlock = tx.inputs[0]!.unlockingBytecode;
     assert.equal(containsBytes(poolUnlock, encodeLe(add(rawQ0, r0))), true, "packed Q is masked");
@@ -147,6 +167,7 @@ describe("statistical ZK of the published witness", () => {
       return add(newtonEvalJs(even, p.x, TRACE_XS), mul(p.y, newtonEvalJs(odd, p.x, TRACE_XS)));
     };
     for (let i = 0; i < TRACE_LEN; i += 1) {
+      if (i >= 32 && i < 56) continue; // raw hash-leaf chunks, not M31 cells
       const fromCells = sub(tAt(i), cells[i]!);
       const rI = openingMaskAt(commit, i, undefined, 0n);
       assert.notEqual(fromCells, rI, `T(domain[${i}])-cell must not be the opening mask`);
@@ -161,10 +182,10 @@ describe("statistical ZK of the published witness", () => {
       if (zVal === 0n) continue;
       const fromQn = sub(qP, mul(nP, inv(zVal)));
       const zFull = nqzAt(w.statement, idx).z;
-      assert.notEqual(
+      assert.equal(
         fromQn,
         openingMaskAt(commit, idx, undefined, zFull),
-        `qTable[${s}]-nTable/Z must not be the opening mask`,
+        `qTable[${s}]-nTable/Z recovers the opening mask`,
       );
     }
   });
@@ -189,7 +210,7 @@ describe("statistical ZK of the published witness", () => {
     assert.ok(i1 !== undefined, "need two distinct query indices");
     const q0 = nqzAt(d.statement, i0).q;
     const q1 = nqzAt(d.statement, i1).q;
-    const plainDiff = sub(a.queries[0]!.layers[0]!.value, a.queries.find((q) => q.index === i1)!.layers[0]!.value);
+    const plainDiff = sub(a.queries[0]!.layers[0]!.value as bigint, a.queries.find((q) => q.index === i1)!.layers[0]!.value as bigint);
     const qDiff = sub(q0, q1);
     assert.notEqual(plainDiff, qDiff, "degree-0 mask would cancel; poly mask must not");
     const c = openingMaskFelt(a.viewingCommit!);

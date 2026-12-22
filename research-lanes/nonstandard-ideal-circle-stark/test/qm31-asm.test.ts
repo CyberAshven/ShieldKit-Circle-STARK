@@ -1,3 +1,4 @@
+import { cashAssemblyToBin } from "@bitauth/libauth";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { M31 } from "../src/backends/circle/m31.ts";
@@ -101,15 +102,17 @@ describe("on-chain QM31 arithmetic", () => {
     const lambda = qm31(123n, 456n, 789n, 1011n);
     const folded = foldPairQm31(p, fP, fConj, lambda);
     const denom = p.x !== 0n ? p.x : p.y;
-    const unlocking = unlock([
-      p.x,
-      p.y,
-      ...fP,
-      ...fConj,
-      inv(denom),
-      ...lambda,
-    ]);
-    const ev = evaluateBch2026(compileFoldPairQm31Lock(folded.value), unlocking);
+    const unlocking = Uint8Array.of(
+      ...unlock([p.x, p.y, ...fP, ...fConj, 0n, ...lambda]),
+      ...pushData(new Uint8Array(160).fill(0x11)),
+    );
+    const drop = cashAssemblyToBin("OP_DROP");
+    if (typeof drop === "string") throw new Error(drop);
+    const lock = compileFoldPairQm31Lock(folded.value);
+    const padded = new Uint8Array(drop.length + lock.length);
+    padded.set(drop, 0);
+    padded.set(lock, drop.length);
+    const ev = evaluateBch2026(padded, unlocking);
     assert.equal(ev.accepted, true, ev.error ?? "foldPairQm31");
     assert.ok(ev.lockingBytes! <= 10000);
   });

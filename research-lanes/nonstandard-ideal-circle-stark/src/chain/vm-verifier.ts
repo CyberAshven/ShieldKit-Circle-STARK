@@ -13,7 +13,10 @@ import {
   compileFriQueryKernel,
   compileFriQueryLockP2sh32,
   FRI_KERNEL_INPUTS,
+  FRI_LEFTOVER_BYTES,
   FRI_PAIR_BYTES,
+  FRI_PAIR_BYTES_L0,
+  FRI_PAIR_BYTES_QM,
   FRI_QUERY_KERNEL,
 } from "./fri-kernel.ts";
 import {
@@ -185,7 +188,7 @@ function packedForOpening(p: FriProof, layerRoots?: Uint8Array[]): Uint8Array {
     packed.set(roots[r] ?? new Uint8Array(32), r * 32);
   }
   for (let s = 0; s < p.queries.length && s < FRI_QUERIES; s += 1) {
-    packed.set(encodeLe(p.queries[s]!.layers[0]!.value), AIR_OFF_QTABLE + s * 4);
+    packed.set(encodeLe(p.queries[s]!.layers[0]!.value as bigint), AIR_OFF_QTABLE + s * 4);
   }
   return packed;
 }
@@ -209,11 +212,12 @@ export function evaluateFriQueryOpening(args: {
     for (let r = 0; r < COMMITTED_LAYERS; r += 1) p.set(roots[r]!, r * 32);
     return p;
   })();
-  // N=1 unlocking consumes the last remaining pair group. Isolated openings
-  // carry one 56-byte group; qTable still keys off `slot`.
-  const pairs = new Uint8Array(FRI_PAIR_BYTES);
-  pairs.set(args.left, layer * 8);
-  pairs.set(args.right, layer * 8 + 4);
+  // N=1 unlocking consumes the last 8-byte layer-0 group of the leftover;
+  // remaining later-layer leftover must equal the kernel's expected tail.
+  const stride = layer === 0 ? FRI_PAIR_BYTES_L0 : FRI_PAIR_BYTES_QM;
+  const pairs = new Uint8Array(FRI_LEFTOVER_BYTES - (FRI_QUERIES - 1) * stride);
+  pairs.set(args.left, pairs.length - stride);
+  pairs.set(args.right, pairs.length - stride + args.left.length);
   const carrierBody = packed.length >= AIR_PACKED_SIZE
     ? packed.length === AIR_PACKED_SIZE
       ? concatBytes(packed.subarray(0, AIR_PACKED_SIZE), pairs)
@@ -868,8 +872,8 @@ export function evaluateFalseRoot(proof: FriProof | Uint8Array): VmEval {
   const packed = packedForOpening(p);
   packed.set(bad, 0);
   return evaluateFriQueryOpening({
-    left: encodeLe(lo ? layer.value : layer.partner),
-    right: encodeLe(lo ? layer.partner : layer.value),
+    left: encodeLe((lo ? layer.value : layer.partner) as bigint),
+    right: encodeLe((lo ? layer.partner : layer.value) as bigint),
     root: bad,
     parentPath: layer.path,
     parentIndex: parentIndexOf(i, n),

@@ -23,29 +23,40 @@ export function copy4(ar: number, ai: number, br: number, bi: number): string {
  * CM31 mul. Stack: a0 a1 b0 b1 → re im.
  * (a+bi)(c+di) = (ac−bd)+(ad+bc)i
  */
+const P2 = BigInt(M31_P) * BigInt(M31_P);
+const CM31_SUB_PAD = 64n * P2;
 export const CM31_MUL_ASM = `
-OP_3 OP_PICK
-OP_1 OP_PICK
-${M31_MUL}
-OP_3 OP_PICK
-OP_3 OP_PICK
-${M31_MUL}
-${M31_ADD}
+OP_2DUP
+OP_ADD
 OP_TOALTSTACK
 OP_3 OP_PICK
-OP_2 OP_PICK
-${M31_MUL}
+OP_3 OP_PICK
+OP_ADD
+OP_FROMALTSTACK
+OP_MUL
 OP_TOALTSTACK
-OP_2 OP_PICK
-OP_1 OP_PICK
-${M31_MUL}
+OP_3 OP_ROLL
+OP_2 OP_ROLL
+OP_MUL
+OP_TOALTSTACK
+OP_MUL
+OP_FROMALTSTACK
+OP_2DUP
+OP_ADD
 OP_FROMALTSTACK
 OP_SWAP
-${M31_SUB}
+OP_SUB
+<${CM31_SUB_PAD}>
+OP_ADD
+<${M31_P}>
+OP_MOD
 OP_TOALTSTACK
-OP_2DROP
-OP_2DROP
-OP_FROMALTSTACK
+OP_SWAP
+OP_SUB
+<${CM31_SUB_PAD}>
+OP_ADD
+<${M31_P}>
+OP_MOD
 OP_FROMALTSTACK
 `;
 
@@ -246,6 +257,15 @@ OP_FROMALTSTACK
 OP_FROMALTSTACK
 OP_FROMALTSTACK
 `;
+
+/** Unscaled even/odd: e=a+b, o=a-b+p (no /2, no mod). Same stack shape as QM31_EVEN_ODD_ASM. */
+const M31_SUB_HALF = `${M31_SUB}\n<${M31_TWO_INV}>\n${M31_MUL}`;
+const M31_ADD_HALF = `${M31_ADD}\n<${M31_TWO_INV}>\n${M31_MUL}`;
+export const QM31_EVEN_ODD_RAW_ASM = QM31_EVEN_ODD_ASM
+  .split(M31_SUB_HALF)
+  .join(`OP_SUB\n<${M31_P}>\nOP_ADD`)
+  .split(M31_ADD_HALF)
+  .join("OP_ADD");
 
 /** Four limbs (a3 on top) → 16-byte LE blob matching encodeQm31. */
 export const QM31_TO_BLOB_ASM = `

@@ -78,7 +78,9 @@ export function soundnessWorksheet(): SoundnessWorksheet {
     note:
       "Query worksheet 36×3+20=128 at rate 2/B is ethSTARK-style speculative (not Stwo-128). " +
       "Field is QM31 (~124). SZ on TRACE 64 over QM31 is not tens of bits. " +
-      "min(query, field, SZ, hash-RO) ≥ 100. qTable/layer-0 stay M31.",
+      "min(query, field, SZ, hash-RO) ≥ 100. FRI_VERSION 12 folds P(z)=z^63 f(z) with degree-halving " +
+      "fold and enforces a constant final layer (JS and on-chain); bound remains conjectural, not a Lean proof. " +
+      "qTable/layer-0 stay M31.",
   };
 }
 

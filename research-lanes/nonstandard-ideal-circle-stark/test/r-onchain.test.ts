@@ -21,7 +21,6 @@ import {
   AIR_OFF_NTABLE,
   AIR_OFF_ODD,
   AIR_OFF_OPEN_MASK,
-  AIR_OFF_NTABLE,
   AIR_OFF_QTABLE,
   AIR_OFF_IDX,
   SCALAR_MUL_FAST,
@@ -111,7 +110,7 @@ describe("on-chain R_on + Z·R_off (plan 4)", () => {
     const commit = crypto.getRandomValues(new Uint8Array(32));
     const on = openingMaskCoeffs(commit, defaultInternalHash(), "on");
     const off = openingMaskCoeffs(commit, defaultInternalHash(), "off");
-    const blob = new Uint8Array(32 + 144);
+    const blob = new Uint8Array(32 + 124);
     blob.set(encodeFeltBlob(on), 0);
     blob.set(encodeFeltBlob(off), 32);
     const index = 17;
@@ -120,7 +119,7 @@ describe("on-chain R_on + Z·R_off (plan 4)", () => {
       [0, OPEN_MASK_DEGREE, on],
       [32, OPEN_MASK_OFF_DEGREE, off],
     ] as const) {
-      const expected = evalMaskPoly(coeffs, index);
+      const expected = evalMaskPoly(coeffs, x);
       const lock = cashAssemblyToBin(`
 ${evalMaskPolyFromBlobAsm(offset, degree)}
 <${expected.toString()}>
@@ -136,13 +135,17 @@ OP_NUMEQUAL
     const commit = crypto.getRandomValues(new Uint8Array(32));
     const on = openingMaskCoeffs(commit, defaultInternalHash(), "on");
     const off = openingMaskCoeffs(commit, defaultInternalHash(), "off");
-    const blob = new Uint8Array(32 + 144);
+    const blob = new Uint8Array(32 + 124);
     blob.set(encodeFeltBlob(on), 0);
     blob.set(encodeFeltBlob(off), 32);
     const index = 17;
     const z = 100n;
     const expected = openingMaskAt(commit, index, defaultInternalHash(), z);
+    const body = cashAssemblyToBin(SCALAR_MUL_FAST);
+    if (typeof body === "string") throw new Error(body);
+    const defineSmul = `<0x${Buffer.from(body).toString("hex")}> <2> OP_DEFINE`;
     const lock = cashAssemblyToBin(`
+${defineSmul}
 ${openingMaskAtBlobAsm()}
 <${expected.toString()}>
 OP_NUMEQUAL

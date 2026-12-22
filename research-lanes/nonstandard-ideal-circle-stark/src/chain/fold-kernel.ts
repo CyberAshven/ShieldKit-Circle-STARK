@@ -22,6 +22,7 @@ import { foldDefinesAsm, foldQueriesAsm } from "./fold-asm.ts";
 import { fusedRPrepAsm } from "./r-kernel.ts";
 import { SHA_BIT_SHARD_BYTES } from "./sha-bit-air.ts";
 import { BOOL_CHECK_INPUT, compileBooleanityLocks } from "./booleanity-kernel.ts";
+import { peepholeAsm } from "./asm-opt.ts";
 
 export const FOLD_KERNEL_INPUTS = 1;
 export const FOLD_KERNEL_INDEX = 14;
@@ -74,8 +75,10 @@ export function foldInvsBlob(packed: Uint8Array, queryIndex: number, nFold: numb
     const idx = (packed[off]! << 8) | packed[off + 1]!;
     let p = scalarMul(G1024, BigInt(idx % (FRI_N >> 1)));
     for (let r = 0; r < COMMITTED_LAYERS; r += 1) {
-      const denom = p.x !== 0n ? p.x : p.y;
-      out.set(encodeLe(inv(denom)), q * INV_GROUP_BYTES + r * 4);
+      // Shift parity flag consumed by QM-layer folds (layers 1..5 odd, layer 6 even).
+      // Layer 0's secure fold ignores this slot.
+      const flag = r >= 1 && r < 6 ? 1n : 0n;
+      out.set(encodeLe(flag), q * INV_GROUP_BYTES + r * 4);
       if (r + 1 < COMMITTED_LAYERS) {
         p = addPoints(p, p);
         if (idx % (FRI_N >> (r + 1)) >= FRI_N >> (r + 2)) {
@@ -233,6 +236,7 @@ OP_ENDIF
       : "";
   return `
 ${foldDefinesAsm(queryIndex)}
+OP_SWAP
 <${nFold * PAIR_BYTES}>
 OP_SPLIT
 ${dropShaBit}
@@ -260,7 +264,7 @@ ${(Array.isArray(pinBooleanity)
 OP_SIZE
 <${FOLD_VK_PIN.length}>
 OP_NUMEQUALVERIFY
-OP_DROP
+OP_2DROP
 OP_1
 `;
 }
@@ -297,7 +301,7 @@ export function compileFoldKernel(
   queryIndex = 0,
   pinBooleanity: boolean | FoldPinLock[] = false,
 ): Uint8Array {
-  const bin = cashAssemblyToBin(foldKernelAsm(nFold, queryIndex, pinBooleanity));
+  const bin = cashAssemblyToBin(peepholeAsm(foldKernelAsm(nFold, queryIndex, pinBooleanity)));
   if (typeof bin === "string") throw new Error(`fold-kernel: ${bin}`);
   if (bin.length >= FOLD_REDEEM_PAD) return bin;
   const pairs = Math.ceil((FOLD_REDEEM_PAD - bin.length) / 2);
@@ -354,5 +358,29 @@ export function foldKernelUnlocking(
   const out = new Uint8Array(push.length + redeem.length);
   out.set(push, 0);
   out.set(redeem, push.length);
-  return out;
+  // Density dummy sits between body and redeem so the first push is still the
+  // body (note-auth and booleanity kernels read it via FIRST_PUSH_BODY).
+  // Six-query consensus folds need headroom; the kernel OP_SWAPs it to the bottom.
+  const base = push.length + redeem.length;
+  const padTarget = nFold === FOLD_QUERIES_PER_KERNEL ? Math.max(base + 2, 7_000) : base + 2;
+  let dummy: Uint8Array | undefined;
+  for (const overhead of [1, 2, 3]) {
+    const n = Math.max(1, padTarget - base - overhead);
+    const d =
+      n <= 75
+        ? new Uint8Array([n, ...new Uint8Array(n).fill(0x22)])
+        : n <= 255
+          ? new Uint8Array([0x4c, n, ...new Uint8Array(n).fill(0x22)])
+          : new Uint8Array([0x4d, n & 0xff, (n >> 8) & 0xff, ...new Uint8Array(n).fill(0x22)]);
+    if (base + d.length >= padTarget) {
+      dummy = d;
+      break;
+    }
+  }
+  if (!dummy) throw new Error("fold unlock padding");
+  const padded = new Uint8Array(push.length + dummy.length + redeem.length);
+  padded.set(push, 0);
+  padded.set(dummy, push.length);
+  padded.set(redeem, push.length + dummy.length);
+  return padded;
 }

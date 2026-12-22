@@ -31,7 +31,7 @@ describe("QM31 24-input B skeleton", () => {
       );
       const proved = proveFri(d.statement, wDeposit(note, d.index, d.path));
       const fri = verifyFri(d.statement, proved, wDeposit(note, d.index, d.path));
-      assert.equal(fri.ok, true, fri.reason ?? "verifyFri");
+      assert.equal(fri.ok, true, fri.ok ? "" : fri.reason);
       const raw = encodeFriProof(proved);
       const measured = compileCovenantSuccessor({
         wallet: createLabWallet(),

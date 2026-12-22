@@ -6,7 +6,7 @@
 
 Sibling `ideal-bch-shielded-pool-stark` is the 100 KB / Electrum squeeze. This lane’s product is the same cryptographic object **without** policy 100 KB.
 
-vk changes if any RULES line changes. There is **no vk yet**.
+vk changes if any RULES line changes. Current vk: `circle-fri-m31-qm31-t64-b16-q36-g20-fri12-bc64c18b9b96e9cb9f692199d0513b7915167ca601f1621b7590a584e04f42fc`.
 
 ## What this is
 
@@ -21,7 +21,7 @@ A Chipnet lab for one consensus May-2026 transaction that is B under RULES: Circ
 
 Consensus still binds unlocking/redeem at **10 000 B** each and op-cost at `800 × (41 + unlocking)`. Dropping 100 KB does not drop those. It lets the SHA AIR sit on **extra inputs** (~95 kB extra, ~194 kB with occupancy) instead of leftover shards.
 
-**Occupancy B is ~147 KB** (Chipnet `62c1d6b9…` / 146168 B), not FRI9 498 KB. Commands: [`WORKFLOW.md`](WORKFLOW.md).
+**Occupancy B is ~134 KB** (FRI12 compiled 134,145 B; Chipnet `42526d1e…` / 133,481 B at height 385751), not FRI9 498 KB. Occupancy A is 94,874 B standard; envelope C is 19 standard hops, total 1,318,453 B, pay hop 87,158 B. Commands: [`WORKFLOW.md`](WORKFLOW.md).
 
 ## Run
 

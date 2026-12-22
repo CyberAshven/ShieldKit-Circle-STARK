@@ -156,8 +156,8 @@ OP_SWAP
 
 /**
  * SHA-256 mask coeffs once, squeezed: one digest → 8 felts.
- * On-stream: 1 block (8). Off-stream: 5 blocks, keep 36.
- * Stack: prefix → 176-byte blob.
+ * On-stream: 1 block (8). Off-stream: 4 blocks, keep 31 (deg 30).
+ * Stack: prefix → 156-byte blob.
  */
 export function maskCoeffBlobAsm(): string {
   const block = (stream: 0 | 1, b: number, nFelts: number): string => `
@@ -174,8 +174,7 @@ ${block(0, 0, 8)}
 ${block(1, 0, 8)}
 ${block(1, 1, 8)}
 ${block(1, 2, 8)}
-${block(1, 3, 8)}
-${block(1, 4, 4)}
+${block(1, 3, 7)}
 OP_NIP
 `;
 }
@@ -258,15 +257,37 @@ ${evalMaskPolyWholeBlobAsm(degree)}
 }
 
 /**
+ * On-stream mask only (fused R slot has N=0 so Z=0): R = R_on(i).
+ * Stack: blob i Z → R (consumes blob and Z).
+ */
+export function openingMaskOnAtBlobAsm(smulDef = 2): string {
+  return `
+OP_DROP
+${pushFelt(G1024.x)}
+${pushFelt(G1024.y)}
+<${smulDef}> OP_INVOKE
+OP_DROP
+OP_SWAP
+<32> OP_SPLIT
+OP_DROP
+OP_SWAP
+${evalMaskPolyWholeBlobAsm(OPEN_MASK_DEGREE)}
+`;
+}
+
+/**
  * Stack: blob i Z → R (consumes blob).
  * R = R_on(i) + Z · R_off(i), x = i+1.
  * Split on/off once. Horner must see exactly (blob, x) — one extra item
  * under the loop makes OP_3 PICK steal x.
  */
-export function openingMaskAtBlobAsm(): string {
+export function openingMaskAtBlobAsm(smulDef = 2): string {
   return `
 OP_TOALTSTACK
-<1> OP_ADD
+${pushFelt(G1024.x)}
+${pushFelt(G1024.y)}
+<${smulDef}> OP_INVOKE
+OP_DROP
 OP_SWAP
 <32> OP_SPLIT
 OP_TOALTSTACK
@@ -292,7 +313,7 @@ ${M31_ADD}
  * Stack: packed i Z → packed R.
  * R = R_on(i) + Z · R_off(i), x = i+1.
  */
-export function openingMaskAtPackedAsm(): string {
+export function openingMaskAtPackedAsm(smulDef = 2): string {
   return `
 OP_TOALTSTACK
 OP_SWAP
@@ -303,7 +324,10 @@ ${hexPush(VIEWING_TAG)} OP_SWAP OP_CAT
 ${hexPush(FRI_OPEN_MASK_TAG)} OP_CAT
 ${maskCoeffBlobAsm()}
 OP_ROT
-<1> OP_ADD
+${pushFelt(G1024.x)}
+${pushFelt(G1024.y)}
+<${smulDef}> OP_INVOKE
+OP_DROP
 OP_2DUP
 ${evalMaskPolyFromBlobAsm(0, OPEN_MASK_DEGREE)}
 OP_TOALTSTACK
@@ -360,7 +384,7 @@ OP_DUP
 OP_TOALTSTACK
 OP_SWAP
 OP_TOALTSTACK
-${openingMaskAtPackedAsm()}
+${openingMaskAtPackedAsm(smulDef)}
 OP_FROMALTSTACK
 OP_FROMALTSTACK
 OP_3 OP_PICK
@@ -373,8 +397,7 @@ OP_1 OP_PICK
 OP_0
 OP_NUMEQUAL
 OP_IF
-  OP_0
-  OP_NUMEQUALVERIFY
+  OP_DROP
   OP_1 OP_PICK
   OP_0
   OP_NUMEQUALVERIFY
@@ -457,12 +480,11 @@ OP_SPLIT
 OP_DROP
 OP_BIN2NUM
 OP_TOALTSTACK
-${nAndZFromIAsm(smulDef, vanishDef)}
-OP_DROP
+<0>
 OP_4 OP_PICK
 OP_2 OP_PICK
 OP_2 OP_PICK
-${openingMaskAtBlobAsm()}
+${openingMaskOnAtBlobAsm(smulDef)}
 OP_FROMALTSTACK
 OP_SWAP
 ${M31_SUB}
@@ -507,7 +529,7 @@ OP_DUP
 OP_TOALTSTACK
 OP_SWAP
 OP_TOALTSTACK
-${openingMaskAtPackedAsm()}
+${openingMaskAtPackedAsm(smulDef)}
 OP_FROMALTSTACK
 OP_FROMALTSTACK
 OP_3 OP_PICK
@@ -524,8 +546,7 @@ OP_1 OP_PICK
 OP_0
 OP_NUMEQUAL
 OP_IF
-  OP_0
-  OP_NUMEQUALVERIFY
+  OP_DROP
   OP_1 OP_PICK
   OP_0
   OP_NUMEQUALVERIFY
@@ -573,7 +594,7 @@ OP_OVER
 OP_TOALTSTACK
 OP_2DROP
 OP_FROMALTSTACK
-${openingMaskAtPackedAsm()}
+${openingMaskAtPackedAsm(2)}
 OP_NIP
 ${pushFelt(expected)}
 OP_NUMEQUAL

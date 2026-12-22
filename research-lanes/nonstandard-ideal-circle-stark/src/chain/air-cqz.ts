@@ -38,7 +38,7 @@ import { circleDomain } from "../backends/circle/fri.ts";
 import { COMMITTED_LAYERS, FRI_FINAL, FRI_N, FRI_QUERIES, TRACE_LEN } from "../backends/circle/params.ts";
 import { uniqueQueryIndices } from "../backends/circle/query-sample.ts";
 
-import { decodeFeltBlob, encodeFeltBlob, M31_ADD, M31_MUL, M31_SUB } from "./m31-asm.ts";
+import { decodeFeltBlob, encodeFeltBlob, M31_ADD, M31_MUL, M31_P, M31_SUB } from "./m31-asm.ts";
 import { slotRCqzAsm, slotRCqzBodyAsm } from "./r-kernel.ts";
 
 export const AIR_PACKED_SIZE = 1704;
@@ -161,19 +161,25 @@ OP_BIN2NUM
 export const CIRCLE_ADD = `
 OP_3 OP_PICK
 OP_2 OP_PICK
-${M31_MUL}
+OP_MUL
 OP_3 OP_PICK
 OP_2 OP_PICK
-${M31_MUL}
-${M31_SUB}
+OP_MUL
+OP_SUB
+<${BigInt(M31_P) * BigInt(M31_P)}>
+OP_ADD
+<${M31_P}>
+OP_MOD
 OP_TOALTSTACK
 OP_3 OP_PICK
 OP_1 OP_PICK
-${M31_MUL}
+OP_MUL
 OP_3 OP_PICK
 OP_3 OP_PICK
-${M31_MUL}
-${M31_ADD}
+OP_MUL
+OP_ADD
+<${M31_P}>
+OP_MOD
 OP_TOALTSTACK
 OP_2DROP
 OP_2DROP
@@ -184,39 +190,29 @@ OP_SWAP
 
 /** 10-bit double-and-add [k]G. Stack: k gx gy → accx accy */
 export const SCALAR_MUL_FAST = `
-OP_TOALTSTACK
-OP_TOALTSTACK
+OP_ROT
 ${pushFelt(CIRCLE_ONE.x)}
 ${pushFelt(CIRCLE_ONE.y)}
-OP_FROMALTSTACK
-OP_FROMALTSTACK
-OP_4 OP_ROLL
+<2> OP_ROLL
 ${Array.from({ length: 10 }, () => `
 OP_DUP
 OP_2 OP_MOD
 OP_IF
   OP_TOALTSTACK
-  OP_3 OP_PICK
-  OP_3 OP_PICK
-  OP_3 OP_PICK
-  OP_3 OP_PICK
+  OP_2OVER
   ${CIRCLE_ADD}
-  OP_TOALTSTACK
-  OP_TOALTSTACK
-  OP_2SWAP
-  OP_2DROP
-  OP_FROMALTSTACK
-  OP_FROMALTSTACK
-  OP_2SWAP
   OP_FROMALTSTACK
 OP_ENDIF
 OP_TOALTSTACK
+OP_2SWAP
 OP_2DUP
 ${CIRCLE_ADD}
+OP_2SWAP
 OP_FROMALTSTACK
 OP_2 OP_DIV
 `).join("\n")}
 OP_DROP
+OP_2SWAP
 OP_2DROP
 `;
 

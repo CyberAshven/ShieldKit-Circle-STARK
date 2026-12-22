@@ -71,7 +71,7 @@ describe("envelope A/B/C occupancy gating", () => {
     assert.equal(FRI_QUERIES, 36);
     assert.equal(GRIND_BITS, 20);
     assert.equal(TRACE_LEN, 64);
-    assert.equal(FRI_VERSION, 11);
+    assert.equal(FRI_VERSION, 12);
     assert.equal(foldKernelCount(SLOT_KERNEL_COUNT_CONSENSUS), 6);
     assert.equal(foldQueriesPerKernel(SLOT_KERNEL_COUNT_CONSENSUS), 6);
     assert.equal(booleanityKernelCount(SLOT_KERNEL_COUNT_CONSENSUS, false), 0);

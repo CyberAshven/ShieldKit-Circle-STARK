@@ -136,7 +136,7 @@ export function buildShaLdeLeaves(args: {
   const interp = interpolateCircle(args.small, mix);
   const zLde = vanishingOnTrace(args.big, args.small);
   const rOff = shaOffCoeffs(args.commit, args.hash);
-  const mixes = args.big.map((p, i) => add(evalCirclePoly(interp, p), mul(zLde[i]!, evalMaskPoly(rOff, i))));
+  const mixes = args.big.map((p, i) => add(evalCirclePoly(interp, p), mul(zLde[i]!, evalMaskPoly(rOff, p.x))));
   const nLeaf = args.big.length / SHA_LDE_BUNDLE;
   const leaves = Array.from({ length: nLeaf }, (_, k) =>
     encodeShaLdeLeaf(prefix, mixes.slice(k * SHA_LDE_BUNDLE, (k + 1) * SHA_LDE_BUNDLE)),
