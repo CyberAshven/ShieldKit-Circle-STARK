@@ -26,6 +26,7 @@ its position never appear on chain. Everything is enforced by Script, nothing by
 - Spend: knows (sk, rho, a_in, path) with leaf in the tree with root R; nf as above;
   cm1 = leaf(ad1, a1), cm2 = leaf(ad2, a2); a_in = a1 + a2 + w; all amounts in [0, 2^56).
 - Public: R, nf, cm1, cm2, w. Everything else is witness.
+- Tags (4 bytes ASCII): TAG_AD = "SAD1", TAG_NF = "SNF1", TAG_CM = "SCM1".
 
 ## 3. Trace layout, T = 4096 = 8 superblocks of P = 512 rows
 
