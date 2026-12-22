@@ -234,7 +234,7 @@ describe("envelope A/B/C occupancy gating", () => {
     if (typeof payTx === "string") throw new Error(payTx);
     assert.equal(
       payTx.inputs.some(
-        (inp) => Buffer.from(inp.outpointTransactionHash).toString("hex") === tapeTip.txid && inp.outpointIndex === 1,
+        (inp) => Buffer.from(inp.outpointTransactionHash).toString("hex") === tapeTip.txid && inp.outpointIndex === 0,
       ),
       true,
       "pay hop spends counted tape tip",

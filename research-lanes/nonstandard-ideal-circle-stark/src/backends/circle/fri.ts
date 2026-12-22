@@ -15,7 +15,7 @@ import {
   type InternalHash,
   type InternalHashId,
 } from "./internal-hash.ts";
-import { commitNote } from "../../pool/notes.ts";
+import { opensLeaf, validOwnerSecret } from "../../pool/notes.ts";
 import {
   freshViewingKey,
   maskAuth,
@@ -620,7 +620,7 @@ export function mutateTraceAndProve(statement: PoolStatement, bumpIndex: number,
 
 function authPreimageOpen(auth: FriAuth, hash: InternalHash): boolean {
   try {
-    return eq32(auth.leaf, commitNote(openedNote(auth), hash));
+    return opensLeaf(auth.leaf, openedNote(auth), hash);
   } catch {
     return false;
   }
@@ -741,6 +741,7 @@ export function verifyFri(
     : opts.viewingKey && opts.viewingKey.length === VIEWING_PAD_LEN
       ? unmaskAuth(proof.auth, opts.viewingKey)
       : undefined;
+  if (mixOpened && !validOwnerSecret(mixOpened.owner)) return { ok: false, reason: "auth owner key" };
   const mixAuth = mixOpened ? openedNote(mixOpened) : undefined;
   const mixNote = witNote ?? (mixAuth && mixAuth.rho.length === 32 ? mixAuth : undefined);
   const haveMixC = Boolean(mixNote);

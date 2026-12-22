@@ -1,5 +1,5 @@
-import { secp256k1 } from "@bitauth/libauth";
-import { concatBytes, sha256, ZERO32 } from "./bytes.ts";
+import { secp256k1, validateSecp256k1PrivateKey } from "@bitauth/libauth";
+import { concatBytes, eq32, sha256, ZERO32 } from "./bytes.ts";
 import { commitAmount } from "../amounts/hash-commit.ts";
 import {
   defaultInternalHash,
@@ -40,6 +40,15 @@ export function ownerTag(ownerSecret: Uint8Array): Uint8Array {
 export function commitNote(note: Note, hash: InternalHash = defaultInternalHash()): Uint8Array {
   const c = commitAmount(note.amountSats, note.rho, hash);
   return hash.digest(concatBytes(c, note.rho, ownerTag(note.ownerSecret)));
+}
+
+export function validOwnerSecret(ownerSecret: Uint8Array): boolean {
+  return ownerSecret.length === 32 && validateSecp256k1PrivateKey(ownerSecret);
+}
+
+/** For verifiers: an unusable owner key in a proof is a mismatch, not an exception. */
+export function opensLeaf(leaf: Uint8Array, note: Note, hash: InternalHash = defaultInternalHash()): boolean {
+  return validOwnerSecret(note.ownerSecret) && eq32(leaf, commitNote(note, hash));
 }
 
 export function nullifierOf(

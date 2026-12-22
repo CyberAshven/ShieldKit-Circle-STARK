@@ -1,5 +1,5 @@
 import { encodeStatement, type PoolStatement } from "../../pool/statement.ts";
-import { IncrementalMerkle, commitNote, nullifierOf, type Note } from "../../pool/notes.ts";
+import { IncrementalMerkle, commitNote, nullifierOf, opensLeaf, validOwnerSecret, type Note } from "../../pool/notes.ts";
 import { eq32, isZero32, ZERO32 } from "../../pool/bytes.ts";
 import { commitAmount } from "../../amounts/hash-commit.ts";
 import { defaultInternalHash, type InternalHash } from "./internal-hash.ts";
@@ -106,7 +106,7 @@ export function checkAuthRelation(
     return { ok: false, reason: "leaf preimage width" };
   }
   const opened = openedNote(auth);
-  if (!eq32(auth.leaf, commitNote(opened, hash))) return { ok: false, reason: "leaf preimage" };
+  if (!opensLeaf(auth.leaf, opened, hash)) return { ok: false, reason: "leaf preimage" };
   const openedCommit = commitAmount(opened.amountSats, opened.rho, hash);
   if (!eq32(auth.amountCommit, openedCommit)) return { ok: false, reason: "amount commit" };
   if (statement.action === "DEPOSIT") {
@@ -170,6 +170,7 @@ export function checkBatchSpends(
     if (seen.has(s.index)) return { ok: false, reason: "batch duplicate index" };
     seen.add(s.index);
     if (s.note.amountSats <= 0n) return { ok: false, reason: "batch amount" };
+    if (!validOwnerSecret(s.note.ownerSecret)) return { ok: false, reason: "batch owner key" };
     const leaf = commitNote(s.note, hash);
     if (!nativeWalk(leaf, s.index, s.path, root, hash)) {
       return { ok: false, reason: "batch membership" };
