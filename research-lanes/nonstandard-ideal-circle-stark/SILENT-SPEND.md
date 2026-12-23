@@ -210,17 +210,19 @@ Script verifier kernels (BCH 2026 CashVM, all checks run in Script):
 - `src/silent/pool-covenant.ts`, `nf-kernel.ts`, `spend-tx.ts`: pool covenant, sparse nullifier kernel, and
   transaction assembly (prep -> PAA1 genesis with 330 kernel UTXOs -> spend).
 
-## Chipnet landing (2026-12-22/23)
+## Chipnet broadcast and regtest confirmed landing (2026-12-22/23)
 
 - Prep tx: `7648e2c31463bcb5945490f376bef3f687991b42a4cc74f331abb9d1855c2a2b` (185 B, 400 sats fee).
 - Genesis pool NFT tx: `7ff4e30c403d0dcca832d2f19f7b531c22381c866101f2d6f51d2bd6991a1113` (14,914 B, 15,914 sats fee; pool value 4,000 sats; 330 kernel UTXOs; change 91,779 sats). Token category = prep txid.
-- Silent-spend tx: `097fc353eb29f79b1bf9bfbda9c3cf89145349850d30119d0d8d65df8cfe0a53`, **829,559 B**, 331 inputs, 2 outputs, fee 839,559 sats (1.012 sat/B). Max unlocking 9,725 B (weight group-0 kernel), max redeem 3,770 B (QDC), pool unlocking 3,846 B / redeem 2,522 B. Accepted by the Knuth Chipnet JSON-RPC node (`sendrawtransaction`).
+- Silent-spend tx: `097fc353eb29f79b1bf9bfbda9c3cf89145349850d30119d0d8d65df8cfe0a53`, **829,559 B**, 331 inputs, 2 outputs, fee 839,559 sats (1.012 sat/B). Max unlocking 9,725 B (weight group-0 kernel), max redeem 3,770 B (QDC), pool unlocking 3,846 B / redeem 2,522 B. Accepted into the Knuth Chipnet JSON-RPC mempool (`sendrawtransaction`), but not mined: Chipnet's 1-minute block interval scales the static 2,000,000-byte maximum to 200,000 bytes and the current `getblocktemplate` `sizelimit` is 200,002 bytes, so no valid Chipnet block can include this transaction. An oversized block would only be a private fork and is rejected by public nodes; ABLA cannot grow the limit while blocks are capped below its growth threshold.
 - Proof: `SLNT0001`, 116,932 B; Python-independent JS oracle `verifySilentProof` passed; local BCH 2026 VM accepted all 331 inputs with total operation cost 404,971,526 and max per-input density 0.9950 (group-0 weight/V kernel).
 - Seed: `293d20ef2fc7804801580a37706744f6da730afffe020de5e6475b169ea665f3` (derived from the genesis outpoint, commitments, value change and two outputs; checked by both Script and `computeSpendSeed`).
 - Public statement: old noteRoot `147503f567e7d3b4197cad529a80152458b5520feccdd4978abf5f3f7c9c031e`, nf `b222feb5e8f13d80c9620b0c216591946ad0f350bb04f998429412ca34e431a1`, new leaves cm1/cm2 from the witness, withdrawal 1,000 sats to the lab P2PKH; successor noteRoot appends cm1 and cm2 at indices 1 and 2 and nullifierRoot inserts nf into the depth-128 sparse tree. No sk/rho/amount/owner preimages appear on chain.
 
-Script plan: the static fixed root is a lock constant; a query kernel opens trace/fixed/
-quotient rows and three FRI cosets, recomputes F(d_q), checks folds and final polynomial.
-A global kernel checks transcript/SHA, grind/query indices, public digest limbs, and the AIR
-identity at z. Shared derived values (weights/V_j) can be supplied in proof data and checked
-once by the global kernel.
+### Regtest consensus confirmation
+
+BCHN 29.2.0 regtest node with May 2026 rules active (`-upgrade12activationheight=1`, block limit 32 MB):
+
+- Prep: `7292d2dc64aa551c96b06bd591c9266fbacfcc1164ef173926cfc66105b75e99` (block 107).
+- Pool genesis: `dba93c388569ead9b22159d466afc19ac638dc8141c1c0b797f5b6621ace2f0d` (block 108).
+- Silent spend: `4944e080e576c15c8a48b81593cc73ba6bdf34b96a44cf9d65915a7899e93231` — **829,559 B**, seed `452c40f84f1aa8ff9ca59059d6384d58c41d776b8652bbc268e8b7f1a6685333` — included in block **110** `637079b0bff79d0dba6375c3d0f786b310c3878a7511d54a50bb7947e88f447d` (829,734 B block, 2 txs). `submitblock` accepted it and BCHN validated all 331 inputs under the May 2026 Script rules; the libauth VM also accepted all 331 inputs.
