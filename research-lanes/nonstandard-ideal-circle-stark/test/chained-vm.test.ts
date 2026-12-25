@@ -11,7 +11,7 @@ import { compileNoteAuthStepLockP2sh32, stepPlan } from "../src/chain/note-auth-
 import { runBatchSuccessor, runMixSuccessor } from "../src/pool/mix-successor.ts";
 import { createLabWallet, p2pkhLockingOf } from "../src/chain/wallet.ts";
 import { encodePublicPaa1, utxoValueFor, type AnyAmountState } from "../src/pool/state.ts";
-import { SLOT_KERNEL_COUNT } from "../src/chain/air-cqz.ts";
+import { AIR_OFF_FINAL, AIR_OFF_IDX, SLOT_KERNEL_COUNT } from "../src/chain/air-cqz.ts";
 import { FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
 import { poolKernelLocks, poolLockP2sh32 } from "../src/chain/covenant-p2s.ts";
 import { RELAY_STANDARD_TX_BYTES, TAPE_HOP_OUT_SATS } from "../src/chain/envelope.ts";
@@ -162,7 +162,7 @@ describe("envelope C on the 2026 VM", { timeout: 900_000 }, () => {
   });
 
   it("a batch too large for a standard pay hop is refused when it is built", () => {
-    assert.throws(() => batch(20), /C pay hop \d+ > 100000 \(20 notes; split the batch\)/);
+    assert.throws(() => batch(24), /C pay hop \d+ > 100000 \(24 notes; split the batch\)/);
   });
 
   it("the pool rejects a last input that only copies the done lock", () => {
@@ -219,5 +219,20 @@ describe("envelope C on the 2026 VM", { timeout: 900_000 }, () => {
     const tx = decodeTransaction(one.chain.timeout.raw);
     if (typeof tx === "string") throw new Error(tx);
     assert.equal(verify(tx, [doneOutput(one, TAPE_HOPS - 1)]), "ok");
+  });
+
+  it("hop 0 fold kernel rejects a non-constant final layer", () => {
+    const tx = txOf(one, 0);
+    const sources = hopSources(one, 0);
+    const u = new Uint8Array(tx.inputs[0]!.unlockingBytecode);
+    const op = u[0]!;
+    const dataOff = op <= 75 ? 1 : op === 0x4c ? 2 : 3;
+    const idx0 = (u[dataOff + AIR_OFF_IDX]! << 8) | u[dataOff + AIR_OFF_IDX + 1]!;
+    const k = idx0 % 8 === 1 ? 2 : 1;
+    u[dataOff + AIR_OFF_FINAL + k * 16]! ^= 1;
+    tx.inputs[0] = { ...tx.inputs[0]!, unlockingBytecode: u };
+    const vm = createVirtualMachineBch2026(true);
+    const st = vm.evaluate({ inputIndex: 9, transaction: tx, sourceOutputs: sources } as never);
+    assert.notEqual(vm.stateSuccess(st), true, "hop 0 fold 0 must reject non-constant final layer");
   });
 });

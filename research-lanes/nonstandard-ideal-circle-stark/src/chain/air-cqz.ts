@@ -256,13 +256,16 @@ OP_UNTIL
 OP_2DROP
 `;
 
-/** Z(zx) = ∏ (zx − xs[k]). Stack: zx → Z */
+/** Z(zx) = ∏ (zx − xs[k]). Stack: zx → Z. Reduces every 8 factors and normalizes sign once at the end. */
 export function vanishingUnrolledAsm(xs: M31El[] = TRACE_XS): string {
   const lines: string[] = [`<1>`];
-  for (const x of xs) {
-    lines.push(`OP_OVER`, pushFelt(x), M31_SUB, M31_MUL);
+  for (let i = 0; i < xs.length; i += 1) {
+    lines.push(`OP_OVER`, pushFelt(xs[i]!), `OP_SUB`, `OP_MUL`);
+    if ((i + 1) % 8 === 0 && i + 1 < xs.length) {
+      lines.push(`<${M31_P}>`, `OP_MOD`);
+    }
   }
-  lines.push(`OP_NIP`);
+  lines.push(`<${M31_P}>`, `OP_MOD`, `<${M31_P}>`, `OP_ADD`, `<${M31_P}>`, `OP_MOD`, `OP_NIP`);
   return lines.join("\n");
 }
 

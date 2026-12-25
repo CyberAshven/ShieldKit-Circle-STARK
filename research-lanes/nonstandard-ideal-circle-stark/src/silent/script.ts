@@ -82,6 +82,17 @@ export function invoke(index: number): string {
   return `<${index}>\nOP_INVOKE`;
 }
 
+const PACK16_ONES = 1n + SCRIPT_X + SCRIPT_X ** 2n + SCRIPT_X ** 3n;
+const PACK16_MASK32 = (() => {
+  const m = new Uint8Array(32);
+  for (let i = 0; i < 4; i += 1) {
+    m[9 * i + 3] = 0x80;
+    m[9 * i + 4] = 0x01;
+  }
+  return m;
+})();
+const PACK16_ZERO32 = new Uint8Array(32);
+
 export const PACK16_BODY = `
 <4> OP_SPLIT OP_TOALTSTACK <0x0000000000> OP_CAT
 OP_FROMALTSTACK <4> OP_SPLIT OP_TOALTSTACK <0x0000000000> OP_CAT
@@ -89,6 +100,11 @@ OP_FROMALTSTACK <4> OP_SPLIT OP_TOALTSTACK <0x0000000000> OP_CAT
 OP_FROMALTSTACK <0x0000000000> OP_CAT
 OP_CAT OP_CAT OP_CAT
 OP_BIN2NUM
+OP_DUP
+${pushNum(PACK16_ONES)} OP_ADD
+<32> OP_NUM2BIN
+${pushBytes(PACK16_MASK32)} OP_AND
+${pushBytes(PACK16_ZERO32)} OP_EQUALVERIFY
 `;
 
 /** Loose packed (lanes < 2^72) -> canonical lanes mod p. */

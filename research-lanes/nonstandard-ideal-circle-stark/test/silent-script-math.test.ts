@@ -118,6 +118,29 @@ test("silent script math: KINV matches fastfield inverse", () => {
   }
 });
 
+test("silent script math: PACK16 rejects non-canonical uint32 limbs >= p", () => {
+  const cases: Array<[string, readonly [number, number, number, number], boolean]> = [
+    ["[0,0,0,0]", [0, 0, 0, 0], true],
+    ["[p-1,p-1,p-1,p-1]", [2147483646, 2147483646, 2147483646, 2147483646], true],
+    ["[p,0,0,0]", [2147483647, 0, 0, 0], false],
+    ["[0,p,0,0]", [0, 2147483647, 0, 0], false],
+    ["[0,0,p,0]", [0, 0, 2147483647, 0], false],
+    ["[0,0,0,p]", [0, 0, 0, 2147483647], false],
+    ["[p+1,0,0,0]", [2147483648, 0, 0, 0], false],
+    ["[0x80000000,0,0,0]", [0x80000000, 0, 0, 0], false],
+    ["[0xffffffff,0,0,0]", [0xffffffff, 0, 0, 0], false],
+    ["[0,0,0,0xffffffff]", [0, 0, 0, 0xffffffff], false],
+  ];
+  for (const [label, limbs, expectOk] of cases) {
+    const blob = new Uint8Array(16);
+    const dv = new DataView(blob.buffer);
+    limbs.forEach((v, i) => dv.setUint32(i * 4, v, true));
+    const res = runP2sh(`${defineFn(PACK16_BODY, 0)}\n${pushBytes(blob)}\n${invoke(0)}\nOP_DROP\nOP_1`);
+    const ok = res.error === undefined && res.stack?.length === 1 && res.stack[0]?.[0] === 1;
+    assert.equal(ok, expectOk, `PACK16 ${label}: got ok=${ok} err=${String(res.error)}`);
+  }
+});
+
 test("silent script math: loose scalar accumulation + reduce matches lane sums", () => {
   const a = [2000000000, 1000000000, 2147483646, 123456789] as const;
   const scalar = 1500000000;

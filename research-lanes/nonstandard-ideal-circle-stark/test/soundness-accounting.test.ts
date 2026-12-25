@@ -28,7 +28,9 @@ describe("Stwo-style soundness accounting and SHA-256 default", () => {
     assert.equal(w.conjecturalBits, 128);
     assert.equal(w.hashBitsSha256Classical, 128);
     assert.equal(w.hashBitsSha256QuantumCollision, 85);
-    assert.equal(w.conservativeClassicalBits, 124);
+    assert.equal(w.conjecturedClassicalBits, 124);
+    assert.equal(w.johnsonPerQueryBits, 1.5);
+    assert.equal(w.johnsonQueryAndGrindBits, 36 * 1.5 + 20);
     assert.equal(w.minBits, 124);
     assert.equal(w.sound, true);
   });

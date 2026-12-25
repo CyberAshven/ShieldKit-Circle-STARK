@@ -189,10 +189,14 @@ OP_NUMEQUAL
     assert.equal(bad.accepted, false, "wrong N must fail");
   });
 
-  it("fused slot 0 on peeled commit/q/idx accepts", () => {
-    const { packed } = mix();
+  it("fused slot 0 on peeled commit/qn/idx accepts and rejects mutated q, n, or commit", () => {
+    const { d, packed } = mix();
     const commit = packed.subarray(AIR_OFF_OPEN_MASK, AIR_OFF_OPEN_MASK + 32);
     const q24 = packed.subarray(AIR_OFF_QTABLE, AIR_OFF_QTABLE + 24);
+    const n24 = packed.subarray(AIR_OFF_NTABLE, AIR_OFF_NTABLE + 24);
+    const qn48 = new Uint8Array(48);
+    qn48.set(q24, 0);
+    qn48.set(n24, 24);
     const idx = packed.subarray(AIR_OFF_IDX, AIR_OFF_IDX + 12);
     const hexPush = (data: Uint8Array) => `<0x${Buffer.from(data).toString("hex")}>`;
     const defineFn = (asm: string, index: number, name: string): string => {
@@ -200,35 +204,60 @@ OP_NUMEQUAL
       if (typeof body === "string") throw new Error(`${name}: ${body}`);
       return `${hexPush(body)}\n<${index}>\nOP_DEFINE`;
     };
-    const inner = Uint8Array.of(...pushData(commit), ...pushData(q24), ...pushData(idx));
-    const lock = cashAssemblyToBin(`
-${defineFn(SCALAR_MUL_FAST, 2, "fast")}
-${defineFn(vanishingUnrolledAsm(VANISH_XS), 3, "vanish")}
-${fusedRPrepAsm()}
-<0>
-${slotRCqzBodyBlobAsm(2, 3)}
-OP_2DROP
-OP_DROP
-OP_1
-`);
-    if (typeof lock === "string") throw new Error(lock);
-    const ev = evalPadded(lock, inner);
-    assert.equal(ev.accepted, true, ev.error ?? "fused slot 0");
-    for (let slot = 1; slot < 6; slot += 1) {
-      const one = cashAssemblyToBin(`
+    const buildLock = (slot: number) => {
+      const bin = cashAssemblyToBin(`
 ${defineFn(SCALAR_MUL_FAST, 2, "fast")}
 ${defineFn(vanishingUnrolledAsm(VANISH_XS), 3, "vanish")}
 ${fusedRPrepAsm()}
 <${slot}>
-${slotRCqzBodyBlobAsm(2, 3)}
+${slotRCqzBodyBlobAsm(2, 3, 0, 6)}
 OP_2DROP
 OP_DROP
 OP_1
 `);
-      if (typeof one === "string") throw new Error(one);
-      const got = evalPadded(one, inner);
+      if (typeof bin === "string") throw new Error(bin);
+      return bin;
+    };
+    const inner = Uint8Array.of(...pushData(commit), ...pushData(qn48), ...pushData(idx));
+    const lock0 = buildLock(0);
+    const ev = evalPadded(lock0, inner);
+    assert.equal(ev.accepted, true, ev.error ?? "fused slot 0");
+    for (let slot = 1; slot < 6; slot += 1) {
+      const got = evalPadded(buildLock(slot), inner);
       assert.equal(got.accepted, true, got.error ?? `fused slot ${slot}`);
     }
+    // Negative checks on an off-trace slot (Z != 0); on-trace (q - R) * 0 == n drops q and R.
+    let offSlot = -1;
+    for (let s = 0; s < 6; s += 1) {
+      const qIdx = (idx[s * 2]! << 8) | idx[s * 2 + 1]!;
+      if (nqzAt(d.statement, qIdx).z !== 0n) {
+        offSlot = s;
+        break;
+      }
+    }
+    assert.ok(offSlot >= 0, "expected at least one off-trace slot in 0..5");
+    const offLock = buildLock(offSlot);
+    const badQ = new Uint8Array(qn48);
+    badQ[offSlot * 4]! ^= 1;
+    assert.equal(
+      evalPadded(offLock, Uint8Array.of(...pushData(commit), ...pushData(badQ), ...pushData(idx))).accepted,
+      false,
+      `mutated qTable[${offSlot}] must fail fused slot ${offSlot}`,
+    );
+    const badN = new Uint8Array(qn48);
+    badN[24 + offSlot * 4]! ^= 1;
+    assert.equal(
+      evalPadded(offLock, Uint8Array.of(...pushData(commit), ...pushData(badN), ...pushData(idx))).accepted,
+      false,
+      `mutated nTable[${offSlot}] must fail fused slot ${offSlot}`,
+    );
+    const badCommit = new Uint8Array(commit);
+    badCommit[0]! ^= 1;
+    assert.equal(
+      evalPadded(offLock, Uint8Array.of(...pushData(badCommit), ...pushData(qn48), ...pushData(idx))).accepted,
+      false,
+      `mutated viewingCommit must fail fused slot ${offSlot}`,
+    );
   });
 
   it("honest (q−R)·Z equals packed booleanity C", () => {

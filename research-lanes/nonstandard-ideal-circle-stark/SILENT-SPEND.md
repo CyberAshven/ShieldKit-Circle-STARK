@@ -226,3 +226,36 @@ BCHN 29.2.0 regtest node with May 2026 rules active (`-upgrade12activationheight
 - Prep: `7292d2dc64aa551c96b06bd591c9266fbacfcc1164ef173926cfc66105b75e99` (block 107).
 - Pool genesis: `dba93c388569ead9b22159d466afc19ac638dc8141c1c0b797f5b6621ace2f0d` (block 108).
 - Silent spend: `4944e080e576c15c8a48b81593cc73ba6bdf34b96a44cf9d65915a7899e93231` — **829,559 B**, seed `452c40f84f1aa8ff9ca59059d6384d58c41d776b8652bbc268e8b7f1a6685333` — included in block **110** `637079b0bff79d0dba6375c3d0f786b310c3878a7511d54a50bb7947e88f447d` (829,734 B block, 2 txs). `submitblock` accepted it and BCHN validated all 331 inputs under the May 2026 Script rules; the libauth VM also accepted all 331 inputs.
+
+## 8. Soundness accounting (parameter estimate, not a proof)
+
+| Quantity | Value |
+|---|---:|
+| Base circle field | M31, 31 bits |
+| Challenge and post-fold field | K = QM31, about 124 bits |
+| Internal hash | SHA-256 via `OP_SHA256` |
+| Trace length T | 4,096 (`2^12`) |
+| LDE size N | 262,144 (`2^18`), blowup 64 (`rho = 1/64`, `log2(1/rho) = 6`) |
+| FRI folds | 3 arity-8 folds (`2^18 -> 2^15 -> 2^12 -> 2^9`), 8-coeff Laurent final polynomial (rate `8/512 = 1/64`) |
+| FRI queries (unique first-fold orbits) | 27 |
+| PoW grind | 20 bits |
+| Query + grind (Stwo/ethSTARK conjecture) | `27 * 6 + 20 = 182`, capped at ~124 by QM31 (and 128 classical SHA-256 collision) |
+| Johnson bound (before commit-phase terms) | `27 * 3 + 20 = 101` bits |
+
+This is a parameter estimate, not a formal proof. Independent review is still required.
+
+## 9. Audit hardening (2026-12-25)
+
+Two critical Script verifier bugs were found and fixed after the 2026-12-22/23 landings:
+
+1. **`QUERY_COUNTER_INPUT` handoff binding (`src/silent/transcript-kernel.ts`)**: Kernels B, C, and D (`bindFrom = 9, 16, 22`) read their starting counter from `QUERY_COUNTER_INPUT`, but Kernels A, B, and C did not verify their ending counter against `QUERY_COUNTER_INPUT`, allowing a prover to grind counter offsets for 18 of 27 queries post-commitment. Kernels A, B, and C now `OP_NUMEQUALVERIFY` `counter - 1` against `QUERY_COUNTER_INPUT[(acceptCount - 1) * 4]`.
+2. **Strict `< p` canonicality in `PACK16_BODY` (`src/silent/script.ts`)**: `PACK16_BODY` unpacked 4 little-endian `uint32` words into base-`2^72` lanes without checking `< 2147483647`, letting non-canonical limbs cause lane borrow/overflow in `KSUB`/`KMUL`. `PACK16_BODY` now verifies `(x + (1 + X + X^2 + X^3)) & mask == 0` over 32 bytes, rejecting any limb `>= p`. To keep input 20 (group-0 weight/V kernel, 177 `PACK16` calls) well under the op-cost density limit, `src/silent/weight-kernel.ts` consumes loop frame items directly instead of copying and dropping them.
+
+Post-fix local BCH 2026 VM measurements (against the saved regtest witness/proof; inputs 1..330 verify cleanly, only input 0 rejects the stale seed because `poolLock` changed with the hardened kernels):
+
+- Serialized spend size: **854,788 B** (limit 1,000,000 B; +25,229 B vs 829,559 B).
+- Max unlocking: **9,798 B** (input 20, limit 10,000 B); pool redeem: **2,522 B**.
+- Total Script operation cost: **403,284,152** (down from 404,971,526).
+- Max per-input density ratio: **0.9583** (input 151, Q2; input 20 dropped from 0.9951 to 0.9397).
+
+The 2026-12-22/23 Chipnet (`097fc353…`) and regtest (`4944e080…`) landings predate these Script fixes and have not yet been re-broadcast or re-mined with the hardened kernels.

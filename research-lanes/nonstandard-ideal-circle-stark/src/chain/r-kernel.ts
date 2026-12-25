@@ -195,6 +195,7 @@ ${maskCoeffBlobAsm()}
  * Horner over a coeff blob that is already the stream (no 32-byte slice).
  * Stack: blob x → R (consumes blob and x). Unrolled: x, acc, pow, rest.
  * No altstack (loop k lived there and stole x from OP_3 PICK).
+ * Reduces pow every 4 steps and acc once at the end (all inputs non-negative M31).
  */
 export function evalMaskPolyWholeBlobAsm(degree: number): string {
   const step = (k: number): string => `
@@ -203,9 +204,9 @@ OP_SPLIT
 OP_SWAP
 OP_BIN2NUM
 OP_2 OP_PICK
-${M31_MUL}
+OP_MUL
 OP_3 OP_ROLL
-${M31_ADD}
+OP_ADD
 OP_SWAP
 OP_ROT
 OP_SWAP
@@ -213,8 +214,8 @@ ${k < degree
     ? `
 OP_SWAP
 OP_3 OP_PICK
-${M31_MUL}
-OP_SWAP
+OP_MUL
+${(k + 1) % 4 === 0 ? `<2147483647> OP_MOD\n` : ""}OP_SWAP
 `
     : ""}
 `;
@@ -225,6 +226,7 @@ OP_3 OP_ROLL
 ${Array.from({ length: degree + 1 }, (_, k) => step(k)).join("\n")}
 OP_DROP
 OP_DROP
+<2147483647> OP_MOD
 OP_NIP
 `;
 }
@@ -453,15 +455,23 @@ OP_FROMALTSTACK
 }
 
 /**
- * Fused R: blob q24 idx12 slot → blob q24 idx12.
- * Vacuous N=0 leftover; occupancy SHA-in-C is the booleanity kernels.
+ * Fused R: blob qnBlob idx12 slot → blob qnBlob idx12.
+ * qnBlob holds q[0..nFold] || nTable[0..nFold] (4 bytes LE each).
+ * Enforces (q - R(i)) * Z([i]G) == nTable (and nTable == 0 when Z == 0),
+ * reusing the single scalar multiplication for both Z and R = R_on + Z*R_off.
  */
-export function slotRCqzBodyBlobAsm(smulDef = 2, vanishDef = 3, _queryIndex = 0): string {
+export function slotRCqzBodyBlobAsm(
+  smulDef = 2,
+  vanishDef = 3,
+  _queryIndex = 0,
+  nFold = 6,
+): string {
   return `
 OP_DUP
+OP_TOALTSTACK
 <2>
 OP_MUL
-OP_2 OP_PICK
+OP_1 OP_PICK
 OP_SWAP
 OP_SPLIT
 OP_NIP
@@ -469,9 +479,11 @@ OP_NIP
 OP_SPLIT
 OP_DROP
 ${BE16_UNSIGNED}
-OP_SWAP
+OP_FROMALTSTACK
 <4>
 OP_MUL
+OP_DUP
+OP_TOALTSTACK
 OP_3 OP_PICK
 OP_SWAP
 OP_SPLIT
@@ -480,21 +492,66 @@ OP_NIP
 OP_SPLIT
 OP_DROP
 OP_BIN2NUM
-OP_TOALTSTACK
-<0>
-OP_4 OP_PICK
-OP_2 OP_PICK
-OP_2 OP_PICK
-${openingMaskOnAtBlobAsm(smulDef)}
 OP_FROMALTSTACK
+<${nFold * 4}>
+OP_ADD
+OP_4 OP_PICK
 OP_SWAP
-${M31_SUB}
-OP_1 OP_PICK
-${M31_MUL}
+OP_SPLIT
+OP_NIP
+<4>
+OP_SPLIT
+OP_DROP
+OP_BIN2NUM
+OP_TOALTSTACK
+OP_TOALTSTACK
+${pushFelt(G1024.x)}
+${pushFelt(G1024.y)}
+<${smulDef}> OP_INVOKE
+OP_DROP
+OP_DUP
+<${vanishDef}> OP_INVOKE
+OP_DUP
 OP_0
-OP_NUMEQUALVERIFY
-OP_DROP
-OP_DROP
+OP_NUMEQUAL
+OP_IF
+  OP_DROP
+  OP_DROP
+  OP_FROMALTSTACK
+  OP_DROP
+  OP_FROMALTSTACK
+  OP_0
+  OP_NUMEQUALVERIFY
+OP_ELSE
+  OP_TOALTSTACK
+  OP_3 OP_PICK
+  <32> OP_SPLIT
+  OP_TOALTSTACK
+  OP_SWAP
+  OP_DUP
+  OP_TOALTSTACK
+  ${evalMaskPolyWholeBlobAsm(OPEN_MASK_DEGREE)}
+  OP_FROMALTSTACK
+  OP_FROMALTSTACK
+  OP_SWAP
+  OP_ROT
+  OP_TOALTSTACK
+  ${evalMaskPolyWholeBlobAsm(OPEN_MASK_OFF_DEGREE)}
+  OP_FROMALTSTACK
+  OP_FROMALTSTACK
+  OP_DUP
+  OP_TOALTSTACK
+  OP_ROT
+  ${M31_MUL}
+  ${M31_ADD}
+  OP_FROMALTSTACK
+  OP_FROMALTSTACK
+  OP_ROT
+  ${M31_SUB}
+  ${M31_MUL}
+  OP_FROMALTSTACK
+  OP_NUMEQUALVERIFY
+OP_ENDIF
 `;
 }
 
