@@ -834,7 +834,7 @@ export function verifyFri(
       } else {
         const nxt = query.layers[r + 1]!;
         if (!isQm31(nxt.value) || !isQm31(nxt.partner)) return { ok: false, reason: `fold next L${r}` };
-        if (!qmEq(nxt.value, folded.value) && !qmEq(nxt.partner, folded.value)) {
+        if (!qmEq(nxt.value, folded.value)) {
           return { ok: false, reason: `fold mismatch L${r}` };
         }
       }

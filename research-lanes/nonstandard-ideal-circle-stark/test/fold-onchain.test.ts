@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { cashAssemblyToBin } from "@bitauth/libauth";
-import { foldPair } from "../src/backends/circle/fold.ts";
+import { foldPair, foldPairQm31 } from "../src/backends/circle/fold.ts";
+import { qm31 } from "../src/backends/circle/qm31.ts";
 import { addPoints, CIRCLE_GEN, scalarMul } from "../src/backends/circle/group.ts";
 import { inv, neg } from "../src/backends/circle/m31.ts";
 import { encodeFriProof, proveFri, verifyFri, wDeposit } from "../src/backends/circle/fri.ts";
@@ -13,7 +14,7 @@ import { encodeStatement } from "../src/pool/statement.ts";
 import { hashBytesToQm31 } from "../src/backends/circle/qm31.ts";
 import { COMMITTED_LAYERS, FRI_N } from "../src/backends/circle/params.ts";
 import { encodeAirPacked, G1024, SLOT_KERNEL_COUNT_CONSENSUS } from "../src/chain/air-cqz.ts";
-import { compileFoldPairLock, compileM31InvLock, lambdaFromPackedAsm } from "../src/chain/fold-asm.ts";
+import { compileFoldPairLock, compileFoldPairQm31Lock, compileM31InvLock, lambdaFromPackedAsm } from "../src/chain/fold-asm.ts";
 import { compileFirstQueryPairsLock, compileFoldKernel, FOLD_QUERIES_PER_KERNEL, foldKernelAsm } from "../src/chain/fold-kernel.ts";
 import { compileFriQueryKernel } from "../src/chain/fri-kernel.ts";
 import { packedWithPairs, friShardUnlockings, queryPairShard } from "../src/chain/fri-openings.ts";
@@ -76,6 +77,40 @@ describe("on-chain Circle fold", () => {
     );
     const ev = evaluateBch2026(compileFoldPairLock(folded.value), unlocking);
     assert.equal(ev.accepted, true, ev.error ?? "foldPair");
+  });
+
+  it("foldPairQm31 accepts odd shift flag 1 and rejects wrong flag 0", () => {
+    const p = scalarMul(CIRCLE_GEN, 13n);
+    const a = qm31(3n, 5n, 7n, 11n);
+    const b = qm31(13n, 17n, 19n, 23n);
+    const lambda = qm31(29n, 31n, 37n, 41n);
+    const expected = foldPairQm31(p, a, b, lambda, true).value;
+    const mkUnlock = (flag: bigint) =>
+      Uint8Array.of(
+        ...pushNum(p.x),
+        ...pushNum(p.y),
+        ...pushNum(a[0]!),
+        ...pushNum(a[1]!),
+        ...pushNum(a[2]!),
+        ...pushNum(a[3]!),
+        ...pushNum(b[0]!),
+        ...pushNum(b[1]!),
+        ...pushNum(b[2]!),
+        ...pushNum(b[3]!),
+        ...pushNum(flag),
+        ...pushNum(lambda[0]!),
+        ...pushNum(lambda[1]!),
+        ...pushNum(lambda[2]!),
+        ...pushNum(lambda[3]!),
+      );
+    const rawLock = compileFoldPairQm31Lock(expected);
+    const lock = Uint8Array.of(0x75, ...rawLock);
+    const pad = pushData(new Uint8Array(512).fill(0x11));
+    const mkPadded = (flag: bigint) => Uint8Array.of(...mkUnlock(flag), ...pad);
+    const ok = evaluateBch2026(lock, mkPadded(1n));
+    assert.equal(ok.accepted, true, ok.error ?? "odd shift flag=1");
+    const bad = evaluateBch2026(lock, mkPadded(0n));
+    assert.equal(bad.accepted, false, "wrong shift parity flag=0 must fail");
   });
 
   it("lambda from packed matches hashToQm31", () => {

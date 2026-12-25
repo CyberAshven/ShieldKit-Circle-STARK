@@ -153,14 +153,11 @@ export function buildWeightKernelAsm(group: number): { asm: string; compiled: Ui
   const wRest = wp[1]!;
   b.moveToTop(w36);
   const wNum = b.op("OP_BIN2NUM", 1, 1)[0]!;
-  // Verify wNum == gammaPow.
+  // Verify wNum == gammaPow (consumes GP).
   const wCmp = b.pick(wNum);
-  const gpCmp = b.pick(GP);
-  b.opArgs([wCmp, gpCmp], "OP_NUMEQUALVERIFY", 0);
-  // newGP = gamma * gammaPow.
-  const gPick = b.pick(G);
-  const gpPick = b.pick(GP);
-  const newGP = b.callArgs([gPick, gpPick], FN_Q.KMUL);
+  b.opArgs([wCmp, GP], "OP_NUMEQUALVERIFY", 0);
+  // newGP = gamma * wNum (since wNum == gammaPow).
+  const newGP = b.callArgs([b.pick(G), b.pick(wNum)], FN_Q.KMUL);
   // Split claim 16B consuming the old C entry.
   b.moveToTop(C);
   const cp = b.op("<16> OP_SPLIT", 1, 2);
@@ -168,25 +165,20 @@ export function buildWeightKernelAsm(group: number): { asm: string; compiled: Ui
   const cRest = cp[1]!;
   const cPack = b.callArgs([c16], FN_Q.PACK16);
   const term = b.callArgs([wNum, cPack], FN_Q.KMUL);
-  const vsPick = b.pick(VS);
-  const newVS = b.opArgs([vsPick, term], "OP_ADD")[0]!;
-  // new counter = K - 1.
-  const kPick = b.pick(K);
-  const one = b.pushRaw("OP_1")[0]!;
-  const newK = b.opArgs([kPick, one], "OP_SUB")[0]!;
-  // Unchanged expected and gamma copies.
-  const newE = b.pick(E);
-  const newG = b.pick(G);
-  // Rebuild frame on top in order [W,C,E,G,GP,VS,K].
-  for (const e of [wRest, cRest, newE, newG, newGP, newVS, newK]) b.moveToTop(e);
-  const newFrame = [wRest, cRest, newE, newG, newGP, newVS, newK];
+  const newVS = b.opArgs([VS, term], "OP_ADD")[0]!;
+  // new counter = K - 1 (consumes K).
+  b.moveToTop(K);
+  const newK = b.op("OP_1SUB", 1, 1)[0]!;
+  // Rebuild frame on top in order [W,C,E,G,GP,VS,K] without copying E or G.
+  for (const e of [wRest, cRest, E, G, newGP, newVS, newK]) b.moveToTop(e);
+  const newFrame = [wRest, cRest, E, G, newGP, newVS, newK];
   b.dropAllExcept(new Set(newFrame));
   // Reorder check: moveToTop in sequence guarantees top order matches newFrame,
   // but dropAllExcept preserves relative order; ensure exact order.
   const finalOrder = b.stack.slice(-7);
   for (let i = 0; i < 7; i += 1) if (finalOrder[i] !== newFrame[i]) throw new Error(`weight frame order ${i}`);
   // Exit flag: counter == 0.
-  const flag = b.pushRaw("<0> OP_PICK <0> OP_NUMEQUAL")[0]!;
+  const flag = b.pushRaw("OP_DUP OP_NOT")[0]!;
   const bodyAsm = b.asm.join("\n");
   // OP_UNTIL consumes flag; remove from tracked stack.
   b.stack.pop();

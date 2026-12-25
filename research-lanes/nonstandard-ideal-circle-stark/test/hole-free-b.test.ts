@@ -18,11 +18,14 @@ import { sha256 } from "../src/pool/bytes.ts";
 import {
   AIR_NEWTON_BYTES,
   AIR_OFF_EVEN,
+  AIR_OFF_FINAL,
+  AIR_OFF_IDX,
   AIR_OFF_NONCE,
   AIR_OFF_NTABLE,
   AIR_OFF_ODD,
   AIR_OFF_OPEN_MASK,
   AIR_OFF_QTABLE,
+  AIR_PACKED_SIZE,
   SLOT_KERNEL_COUNT,
   SLOT_KERNEL_COUNT_CONSENSUS,
   compileSlotsKernel,
@@ -43,13 +46,21 @@ import { compileCovenantSuccessor } from "../src/chain/covenant-spend.ts";
 import { createLabWallet } from "../src/chain/wallet.ts";
 import { encodePublicPaa1, utxoValueFor } from "../src/pool/state.ts";
 import { CONSENSUS_TX_BYTES, RELAY_STANDARD_TX_BYTES, UNLOCKING_MAX_BYTES } from "../src/chain/envelope.ts";
-import { evaluateFriQueryOpening, evaluatePoolSuccessorVm } from "../src/chain/vm-verifier.ts";
-import { compactLayerKernelAsm, compileFriQueryKernel, FRI_KERNEL_INPUTS } from "../src/chain/fri-kernel.ts";
+import { buildPoolSuccessorTx, evaluateFriQueryOpening, evaluatePoolSuccessorVm } from "../src/chain/vm-verifier.ts";
+import {
+  compactLayerKernelAsm,
+  compileFriQueryKernel,
+  FRI_KERNEL_INPUTS,
+  FRI_LEFTOVER_BYTES,
+  FRI_LEFTOVER_LATER_BYTES,
+  FRI_PAIR_BYTES,
+  FRI_PAIR_BYTES_L0,
+} from "../src/chain/fri-kernel.ts";
 import { COMMITTED_LAYERS } from "../src/backends/circle/params.ts";
 import { FOLD_PAIR_ASM, foldQueriesAsm } from "../src/chain/fold-asm.ts";
 import { FOLD_QUERIES_PER_KERNEL, FOLD_KERNEL_COUNT_CONSENSUS, foldKernelAsm } from "../src/chain/fold-kernel.ts";
 import { buildLayerProofs, encodeLayerUnlocking } from "../src/chain/merkle-multiproof.ts";
-import { decodeTransaction } from "@bitauth/libauth";
+import { createVirtualMachineBch2026, decodeTransaction } from "@bitauth/libauth";
 
 function lastPush(u: Uint8Array): Uint8Array {
   let i = 0;
@@ -473,5 +484,140 @@ describe("hole-free statistical-soundness kernels (B)", () => {
     );
     const n0 = evaluatePoolSuccessorVm({ ...base, kernelUnlockings: empty });
     assert.equal(n0.accepted, false, "N=0 must not vacuously accept a full pair blob");
+  });
+
+  it("fold input 12 enforces final constancy, fused R, hardcoded shift parity, and exact next-pair half", () => {
+    const parseFirstPush = (u: Uint8Array): { dataOff: number; dataLen: number } => {
+      const op = u[0]!;
+      if (op <= 75) return { dataOff: 1, dataLen: op };
+      if (op === 0x4c) return { dataOff: 2, dataLen: u[1]! };
+      if (op === 0x4d) return { dataOff: 3, dataLen: u[1]! | (u[2]! << 8) };
+      throw new Error(`unexpected push opcode ${op}`);
+    };
+    const vm = createVirtualMachineBch2026(false);
+    const { w, proof, note, change } = mix();
+    const base = {
+      oldState: w.statement.oldState,
+      newState: w.statement.newState,
+      proof,
+      statement: w.statement,
+      slotKernels: SLOT_KERNEL_COUNT_CONSENSUS,
+      standard: false as const,
+      note,
+      change,
+    };
+    const evalFold0 = (built: ReturnType<typeof buildPoolSuccessorTx>) =>
+      vm.evaluate({ inputIndex: 12, sourceOutputs: built.sourceOutputs, transaction: built.transaction } as never);
+
+    const honest = buildPoolSuccessorTx(base);
+    assert.equal(vm.stateSuccess(evalFold0(honest)), true, "honest fold input 12 must accept");
+
+    const packed = encodeAirPacked(w.statement, proof);
+
+    // 1. finalConstancyAsm isolation: pick k in [1..7] not indexed by any query in 0..5.
+    const usedSlots = new Set<number>();
+    for (let q = 0; q < FOLD_QUERIES_PER_KERNEL; q += 1) {
+      const idx = (packed[AIR_OFF_IDX + q * 2]! << 8) | packed[AIR_OFF_IDX + q * 2 + 1]!;
+      usedSlots.add(idx % 8);
+    }
+    let untouched = -1;
+    for (let k = 1; k < 8; k += 1) {
+      if (!usedSlots.has(k)) {
+        untouched = k;
+        break;
+      }
+    }
+    assert.ok(untouched >= 1 && untouched <= 7, "pigeonhole guarantees an untouched final slot");
+    const badFinal = new Uint8Array(packed);
+    badFinal[AIR_OFF_FINAL + untouched * 16]! ^= 1;
+    assert.notEqual(
+      vm.stateSuccess(evalFold0(buildPoolSuccessorTx({ ...base, airPacked: badFinal }))),
+      true,
+      "fold input 12 must reject non-constant untouched final slot",
+    );
+
+    // 2. Fused R direct rejections on fold input 12 (not only Merkle L0 / BIND_T).
+    // Pick an off-trace slot (Z != 0) because (q - R) * 0 == n drops q and R on-trace.
+    let offSlot = -1;
+    for (let s = 0; s < FOLD_QUERIES_PER_KERNEL; s += 1) {
+      const idx = (packed[AIR_OFF_IDX + s * 2]! << 8) | packed[AIR_OFF_IDX + s * 2 + 1]!;
+      if (nqzAt(w.statement, idx).z !== 0n) {
+        offSlot = s;
+        break;
+      }
+    }
+    assert.ok(offSlot >= 0, "expected at least one off-trace query in fold 0");
+    for (const [label, off] of [
+      [`qTable[${offSlot}]`, AIR_OFF_QTABLE + offSlot * 4],
+      [`nTable[${offSlot}]`, AIR_OFF_NTABLE + offSlot * 4],
+      ["viewingCommit", AIR_OFF_OPEN_MASK],
+    ] as const) {
+      const tampered = new Uint8Array(packed);
+      tampered[off]! ^= 1;
+      assert.notEqual(
+        vm.stateSuccess(evalFold0(buildPoolSuccessorTx({ ...base, airPacked: tampered }))),
+        true,
+        `fold input 12 must directly reject mutated ${label}`,
+      );
+    }
+
+    // 3. Hardcoded shift parity: flipping all invs/flag bytes in fold 0 unlocking must still accept.
+    const invsFlipTx = buildPoolSuccessorTx(base);
+    const u12 = new Uint8Array(invsFlipTx.transaction.inputs[12]!.unlockingBytecode);
+    const p12 = parseFirstPush(u12);
+    const pairsBytes = FOLD_QUERIES_PER_KERNEL * FRI_PAIR_BYTES;
+    const invsBytes = FOLD_QUERIES_PER_KERNEL * COMMITTED_LAYERS * 4;
+    assert.ok(p12.dataLen >= pairsBytes + invsBytes, "fold 0 body holds pairs and invs");
+    for (let i = 0; i < invsBytes; i += 1) {
+      u12[p12.dataOff + pairsBytes + i]! ^= 0xff;
+    }
+    invsFlipTx.transaction.inputs[12] = { ...invsFlipTx.transaction.inputs[12]!, unlockingBytecode: u12 };
+    assert.equal(
+      vm.stateSuccess(evalFold0(invsFlipTx)),
+      true,
+      "fold input 12 must ignore prover-supplied shift parity flag bytes",
+    );
+
+    // 4. nextPairCheckAsm exact-half enforcement (JS + on-chain fold input 12).
+    const decoded = decodeFriProof(proof);
+    const q0l1 = decoded.queries[0]!.layers[1]!;
+    assert.notDeepEqual(q0l1.value, q0l1.partner, "layer-1 pair must have distinct halves");
+    const swappedProof = {
+      ...decoded,
+      queries: decoded.queries.map((q, qi) =>
+        qi !== 0
+          ? q
+          : {
+              ...q,
+              layers: q.layers.map((ly, li) =>
+                li !== 1 ? ly : { ...ly, value: ly.partner, partner: ly.value },
+              ),
+            },
+      ),
+    };
+    assert.equal(verifyFri(w.statement, swappedProof).ok, false, "verifyFri must reject swapped next-pair half");
+
+    const swapTx = buildPoolSuccessorTx(base);
+    const u0 = new Uint8Array(swapTx.transaction.inputs[0]!.unlockingBytecode);
+    const p0 = parseFirstPush(u0);
+    assert.equal(p0.dataLen, AIR_PACKED_SIZE + FRI_LEFTOVER_BYTES, "input 0 carrier holds packed||leftover");
+    const swapRange = (buf: Uint8Array, off: number) => {
+      const left = buf.slice(off, off + 16);
+      buf.copyWithin(off, off + 16, off + 32);
+      buf.set(left, off + 16);
+    };
+    // Carrier leftover is layer-major [L6][L5][L4][L3][L2][L1][L0]; query 0 L1 starts at 5 * FRI_LEFTOVER_LATER_BYTES.
+    swapRange(u0, p0.dataOff + AIR_PACKED_SIZE + 5 * FRI_LEFTOVER_LATER_BYTES);
+    // Fold unlocking pairs are query-major (L0||L1||...||L6)*6; query 0 L1 starts at FRI_PAIR_BYTES_L0.
+    const u12Swap = new Uint8Array(swapTx.transaction.inputs[12]!.unlockingBytecode);
+    const p12Swap = parseFirstPush(u12Swap);
+    swapRange(u12Swap, p12Swap.dataOff + FRI_PAIR_BYTES_L0);
+    swapTx.transaction.inputs[0] = { ...swapTx.transaction.inputs[0]!, unlockingBytecode: u0 };
+    swapTx.transaction.inputs[12] = { ...swapTx.transaction.inputs[12]!, unlockingBytecode: u12Swap };
+    assert.notEqual(
+      vm.stateSuccess(evalFold0(swapTx)),
+      true,
+      "fold input 12 must reject swapped layer-1 pair halves",
+    );
   });
 });

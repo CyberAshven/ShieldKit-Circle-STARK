@@ -368,7 +368,7 @@ export function foldKernelUnlocking(
   // body (note-auth and booleanity kernels read it via FIRST_PUSH_BODY).
   // Six-query consensus folds need headroom; the kernel OP_SWAPs it to the bottom.
   const base = push.length + redeem.length;
-  const padTarget = nFold === FOLD_QUERIES_PER_KERNEL ? Math.max(base + 2, 7_000) : base + 2;
+  const padTarget = nFold === FOLD_QUERIES_PER_KERNEL ? Math.max(base + 2, 7_550) : base + 2;
   let dummy: Uint8Array | undefined;
   for (const overhead of [1, 2, 3]) {
     const n = Math.max(1, padTarget - base - overhead);

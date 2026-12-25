@@ -11,6 +11,7 @@ import {
   AIR_OFF_DIGEST,
   AIR_OFF_FINAL,
   AIR_OFF_IDX,
+  AIR_OFF_NTABLE,
   AIR_OFF_OPEN_MASK,
   AIR_OFF_QTABLE,
   AIR_OFF_ROOTS,
@@ -18,6 +19,8 @@ import {
   CIRCLE_ADD,
   G1024,
   SCALAR_MUL_FAST,
+  VANISH_XS,
+  vanishingUnrolledAsm,
 } from "./air-cqz.ts";
 import { M31_ADD, M31_INV, M31_MUL, M31_P, M31_SUB, M31_TWO_INV } from "./m31-asm.ts";
 import {
@@ -249,13 +252,15 @@ function splitDropPrefixAsm(n: number): string {
 
 /**
  * Consume packed once. No 1848-byte DUP/PICK.
- * Stack: packed → commit q24 idx final digest roots.
+ * Stack: packed → commit qnBlob idx final digest roots.
+ * qnBlob is q[queryIndex..+nFold] || nTable[queryIndex..+nFold] (nFold * 8 bytes).
  */
 export function peelPackedFoldRAsm(nFold: number, queryIndex: number): string {
   const rootsLen = COMMITTED_LAYERS * 32;
   const qOff = AIR_OFF_QTABLE - (AIR_OFF_OPEN_MASK + 32) + queryIndex * 4;
   const idxOff = AIR_OFF_IDX + queryIndex * 2 - (AIR_OFF_QTABLE + queryIndex * 4 + nFold * 4);
-  const finalOff = AIR_OFF_FINAL - (AIR_OFF_IDX + queryIndex * 2 + nFold * 2);
+  const nOff = AIR_OFF_NTABLE + queryIndex * 4 - (AIR_OFF_IDX + queryIndex * 2 + nFold * 2);
+  const finalOff = AIR_OFF_FINAL - (AIR_OFF_NTABLE + queryIndex * 4 + nFold * 4);
   return `
 <${rootsLen}>
 OP_SPLIT
@@ -275,6 +280,15 @@ OP_SPLIT
 ${splitDropPrefixAsm(idxOff)}
 <${nFold * 2}>
 OP_SPLIT
+${splitDropPrefixAsm(nOff)}
+<${nFold * 4}>
+OP_SPLIT
+OP_TOALTSTACK
+OP_SWAP
+OP_TOALTSTACK
+OP_CAT
+OP_FROMALTSTACK
+OP_FROMALTSTACK
 ${splitDropPrefixAsm(finalOff)}
 <128>
 OP_SPLIT
@@ -345,6 +359,7 @@ export function foldDefinesAsm(queryIndex = 0): string {
     defineFn(foldQm31, 4, "foldq"),
     defineFn(BE8_MOD_P, 5, "be8"),
     defineFn(CM31_MUL_ASM, 6, "cmmul"),
+    defineFn(vanishingUnrolledAsm(VANISH_XS), 7, "vanish"),
     defineFn(slotRCqzBodyBlobAsm(1, 7, queryIndex), 8, "rslot"),
     defineFn(lambdaFromBlobAsm(), 9, "lamat"),
     defineFn(qm31MulDef, 11, "qm31mul"),
@@ -462,13 +477,20 @@ function nextPairCheckAsm(r: number): string {
   return `
 ${QM31_TO_BLOB_ASM}
 ${extractPairAsm(r + 1, 1)}
-OP_2 OP_PICK
-OP_EQUAL
-OP_TOALTSTACK
-OP_EQUAL
-OP_FROMALTSTACK
-OP_BOOLOR
-OP_VERIFY
+OP_4 OP_PICK
+OP_4 OP_PICK
+<2> OP_MUL
+OP_SPLIT OP_NIP
+<2> OP_SPLIT OP_DROP
+${BE16_UNSIGNED}
+<${FRI_N >> (r + 1)}> OP_MOD
+<${FRI_N >> (r + 2)}> OP_GREATERTHANOREQUAL
+OP_IF
+  OP_NIP
+OP_ELSE
+  OP_DROP
+OP_ENDIF
+OP_EQUALVERIFY
 `;
 }
 
@@ -504,7 +526,7 @@ function layerFoldAsm(r: number): string {
 ${point}
 ${save}
 ${extractPairAsm(0, 2)}
-${extractInvAsm(0, 4)}
+<0>
 <${5 + 23 - r}>
 OP_PICK
 <9> OP_INVOKE
@@ -521,7 +543,7 @@ OP_TOALTSTACK
 ${BLOB_TO_QM31_ASM}
 OP_FROMALTSTACK
 ${BLOB_TO_QM31_ASM}
-${extractInvAsm(r, 10)}
+<${r < 6 ? 1 : 0}>
 <${11 + 23 - r}>
 OP_PICK
 <9> OP_INVOKE
@@ -674,7 +696,7 @@ OP_SIZE
 OP_NUMEQUALVERIFY
 OP_SWAP
 OP_SIZE
-<${nFold * 4}>
+<${nFold * 8}>
 OP_NUMEQUALVERIFY
 OP_ROT
 OP_SIZE

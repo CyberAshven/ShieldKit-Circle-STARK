@@ -73,7 +73,8 @@ describe("envelope A/B/C occupancy gating", () => {
     assert.equal(booleanityKernelCount(SLOT_KERNEL_COUNT_CONSENSUS, false), 0);
     assert.equal(booleanityKernelCount(SLOT_KERNEL_COUNT_CONSENSUS, true), 3);
     const fused = slotRCqzBodyBlobAsm(1, 7, 0);
-    assert.ok(fused.includes("OP_0"), "fused leftover still N=0 (nTable bind overflowed fold stack)");
+    assert.ok(fused.includes("<7> OP_INVOKE"), "fused R must invoke vanish to bind (q - R) * Z == nTable");
+    assert.ok(fused.includes("OP_NUMEQUALVERIFY"), "fused R must verify against nTable");
     const nfBind = bindPackedNfAndIdAsm();
     assert.ok(nfBind.includes("<96>"), "cqz binds packed nullifierRoot beyond noteRoot");
   });
